@@ -483,8 +483,9 @@ resource "aws_instance" "lab" {
     blocked_cidrs      = var.blocked_cidrs
 
     # Malware checks (phase 0)
-    check_pairs      = lookup(local.check_pairs, each.key, "")
-    mpc_check_script = each.value.role == "relay" ? file("${path.module}/templates/mpc-check.py") : ""
+    check_pairs = lookup(local.check_pairs, each.key, "")
+    # Without Windows line endings, whatever Git did on checkout: the script runs on Linux.
+    mpc_check_script = each.value.role == "relay" ? replace(file("${path.module}/templates/mpc-check.py"), "\r\n", "\n") : ""
   }))
   user_data_replace_on_change = true
 
