@@ -319,7 +319,7 @@ namespace Mpc.Core.Tests
             Assert.Equal("[001/002]", shares[0].Headers[2].Value);
             Assert.Equal("[002/002]", shares[1].Headers[2].Value);
             Assert.Equal(" ", shares[0].Headers[3].Value);
-            Assert.Equal("additive-p61", shares[0].Headers[4].Value);
+            Assert.Equal("additive-b256", shares[0].Headers[4].Value);
 
             foreach (OutgoingShare share in shares)
             {

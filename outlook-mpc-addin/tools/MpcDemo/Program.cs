@@ -53,7 +53,7 @@ namespace Mpc.Demo
                 Directory.CreateDirectory(dir);
             }
 
-            Console.WriteLine("MPC secret-sharing demo  (field: integers mod p = 2^61 - 1 = " + PrimeField.P.ToString("N0", CultureInfo.InvariantCulture) + ")");
+            Console.WriteLine("MPC secret-sharing demo  (format v2: one share byte per byte, added mod 256)");
             Console.WriteLine("Output folder: " + outDir);
 
             // ---------------------------------------------------------------- 1. original
@@ -197,27 +197,36 @@ namespace Mpc.Demo
             return allMatch ? 0 : 1;
         }
 
-        /// <summary>Shows the arithmetic for the first number of the body: share 1 + ... + share N = secret (mod p).</summary>
+        /// <summary>Shows the arithmetic for the body's first bytes: share 1 + ... + share N = secret (mod 256).</summary>
         private static void ShowOneNumber(string body, IReadOnlyList<OutgoingShare> shares)
         {
             byte[] bytes = Utf8(body);
             if (bytes.Length == 0) return;
 
-            ulong secret = AdditiveSharing.Pack(bytes)[0];
-            var parts = shares.Select(s => SharePayload.Decode(s.Files.First(f => f.FileName == SharedMessage.BodyShareFileName).Content).Elements[0]).ToList();
-            ulong sum = 0;
-            foreach (ulong part in parts) sum = PrimeField.Add(sum, part);
+            int count = Math.Min(4, bytes.Length);
+            var parts = shares.Select(s => SharePayload.Decode(s.Files.First(f => f.FileName == SharedMessage.BodyShareFileName).Content).Bytes).ToList();
+            string text = Encoding.UTF8.GetString(bytes, 0, count).Replace("\r", "\\r").Replace("\n", "\\n");
 
-            string text = Encoding.UTF8.GetString(bytes, 0, Math.Min(7, bytes.Length)).Replace("\r", "\\r").Replace("\n", "\\n");
             Console.WriteLine();
-            Console.WriteLine("  How one number is shared: the body's first 7 bytes, \"" + text + "\", packed into one number");
-            Console.WriteLine("    secret          = " + secret.ToString("N0", CultureInfo.InvariantCulture).PadLeft(27));
+            Console.WriteLine("  How the bytes are shared: the body's first " + count + " bytes, \"" + text + "\", one share byte each");
+            Console.WriteLine("    secret              = " + Bytes(bytes, count));
             for (int i = 0; i < parts.Count; i++)
             {
-                string note = i < parts.Count - 1 ? "random" : (parts.Count == 1 ? "the secret itself" : "secret - (the others), mod p");
-                Console.WriteLine(("    share " + (i + 1)).PadRight(20) + "= " + parts[i].ToString("N0", CultureInfo.InvariantCulture).PadLeft(27) + "   (" + note + ")");
+                string note = i < parts.Count - 1 ? "random" : (parts.Count == 1 ? "the secret itself" : "secret - (the others), mod 256");
+                Console.WriteLine(("    share " + (i + 1)).PadRight(24) + "= " + Bytes(parts[i], count) + "   (" + note + ")");
             }
-            Console.WriteLine("    sum of shares mod p = " + sum.ToString("N0", CultureInfo.InvariantCulture).PadLeft(23) + "   " + Tick(sum == secret) + " equals the secret");
+            var sum = new byte[count];
+            foreach (byte[] part in parts)
+            {
+                for (int k = 0; k < count; k++) sum[k] = unchecked((byte)(sum[k] + part[k]));
+            }
+            bool same = sum.SequenceEqual(bytes.Take(count));
+            Console.WriteLine("    sum of shares mod 256 = " + Bytes(sum, count) + "   " + Tick(same) + " equals the secret");
+        }
+
+        private static string Bytes(byte[] data, int count)
+        {
+            return string.Join(" ", data.Take(count).Select(b => b.ToString(CultureInfo.InvariantCulture).PadLeft(3)));
         }
 
         private static KeyValuePair<string, string> Header(string name, string value)

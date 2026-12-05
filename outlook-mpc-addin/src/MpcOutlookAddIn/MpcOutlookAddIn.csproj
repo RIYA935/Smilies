@@ -129,6 +129,12 @@
     <Compile Include="..\Mpc.Core\InternetHeaders.cs">
       <Link>Core\InternetHeaders.cs</Link>
     </Compile>
+    <Compile Include="..\Mpc.Core\Dpf.cs">
+      <Link>Core\Dpf.cs</Link>
+    </Compile>
+    <Compile Include="..\Mpc.Core\MalwareChecks.cs">
+      <Link>Core\MalwareChecks.cs</Link>
+    </Compile>
     <Compile Include="..\Mpc.Core\MpcCoalescer.cs">
       <Link>Core\MpcCoalescer.cs</Link>
     </Compile>

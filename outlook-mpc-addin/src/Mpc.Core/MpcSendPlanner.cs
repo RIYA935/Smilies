@@ -57,7 +57,7 @@ namespace Mpc.Core
                 new KeyValuePair<string, string>(MpcConstants.HeaderChunkId, mpcId),
                 new KeyValuePair<string, string>(MpcConstants.HeaderChunkValue, chunk.ToString()),
                 new KeyValuePair<string, string>(MpcConstants.HeaderResult, MpcConstants.BlankResultValue),
-                new KeyValuePair<string, string>(MpcConstants.HeaderScheme, MpcConstants.SchemeAdditiveP61),
+                new KeyValuePair<string, string>(MpcConstants.HeaderScheme, MpcConstants.SchemeAdditiveB256),
             };
 
             Body = string.Format(

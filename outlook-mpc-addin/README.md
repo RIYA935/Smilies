@@ -75,7 +75,7 @@ It writes `demo-output/`:
 
 The console shows each step: the share headers, the first bytes of every share file, a check that no
 share contains readable text from the original, the arithmetic for one number (share 1 + share 2 =
-secret, mod p), SHA-256 checks that every rebuilt file is identical, and what happens if one server
+secret, mod 256), SHA-256 checks that every rebuilt file is identical, and what happens if one server
 tries to rebuild the message from its share alone. It exits with code 0 only if everything matches.
 
 ## Install on other machines
@@ -214,6 +214,32 @@ address, is **not** deleted with the rest: it is moved to Junk Email with the ca
 pass are removed with the other chunks, as before. Turn this off with `RequireSenderChecks=false`, for mail servers
 that don't add these results (and remove the category from chunks that already failed).
 
+**Malware checks (phase 0).** After the sender checks, the add-in reads the verdict the recipient's
+MPC relays added to each chunk (see the lab's
+[Malware checks](../lab/aws-opentofu/README.md#malware-checks-phase-0)):
+
+```
+X-MPC-Malware: relay.provider-a.test; v=1; id=<X-MPC-ID>; checks=none; removed=; result=<block share>,<warn share>
+```
+
+Only the header named after the relay in the chunk's `X-MPC-Via` counts. The add-in adds the two
+relays' shares mod 2^61 - 1 to get two bits, block and warn, which neither relay learns.
+
+| Verdict | What the add-in does |
+|---|---|
+| pass | rejoins normally |
+| block, or a header that was tampered with (two from one relay, one for another X-MPC-ID, one that can't be read, shares that add up to neither 0 nor 1) | doesn't rejoin; the chunks get the category **"MPC: failed malware checks"** and are moved to Junk Email, and the report lists the message once |
+| warn | rejoins, with a banner at the top of the text and the category **"MPC: malware check warning"** |
+| unchecked (`result=unchecked`, or no header from the relay) | rejoins with a "not checked for malware" banner and the same category |
+| `removed=2` | rejoins without attachment 2 and says so in the banner; if only one relay removed it, it's left out too (one share can't rebuild it), with a warning |
+
+In phase 0 the relays' MPC job is a stub (`checks=none`), so messages pass unless the lab is set
+to return another verdict for testing. Turn this off with `UseMalwareChecks=false`, for relays
+that don't add `X-MPC-Malware` yet (otherwise every message gets the "not checked" banner): the
+add-in then doesn't block, warn or add the category. Attachments listed in `removed=` are still
+left out and named in the banner, because the relays have taken their shares out of the chunks
+and they can't be rebuilt.
+
 ### Settings
 
 `%APPDATA%\MpcOutlookAddIn\settings.ini` (restart Outlook after editing it):
@@ -229,28 +255,51 @@ DnsServers=
 DnsTimeoutMs=2000
 # Rejoin only messages whose chunks all passed the sender checks (SPF, DKIM, DMARC at their MPC relay)
 RequireSenderChecks=true
+# Act on the malware-check verdict from the MPC relays (X-MPC-Malware); removed attachments are left out either way
+UseMalwareChecks=true
 ```
 
 The log is at `%LOCALAPPDATA%\MpcOutlookAddIn\mpc.log`.
 
 ## Secret sharing
 
-**Field.** All arithmetic is in Z_p with p = 2^61 − 1 (a Mersenne prime), in `PrimeField.cs`.
+**Format v2 (what the add-in sends): one share byte per byte, mod 256.** For each byte x and N
+servers, shares 1 to N−1 are uniformly random bytes from the system's cryptographic random number
+generator, and share N is x minus their sum, mod 256. Any N−1 shares are uniformly random whatever x
+is; adding all N gives x back. Byte i of a share is a share of byte i of the data, so the MPC relays
+can read any byte range (the first bytes of a file, the end of a ZIP) at a known position, which the
+malware checks need. With a single SRV record there is only one share, which equals the data, so
+the server sees everything; publish at least two records.
 
-**Packing.** Data is cut into 7-byte groups, each read as a little-endian number below 2^56 (and so
-below p); the last group is padded with zeros. A body or attachment of L bytes becomes ⌈L/7⌉
-field elements.
+**What is shared.**
 
-**Sharing.** For each element x and N servers, shares 1 to N−1 are uniformly random field elements
-from the system's cryptographic random number generator, and share N is x minus their sum, mod p.
-Any N−1 shares are uniformly random whatever x is; adding all N gives x back. Random values are
-taken as the low 61 bits of 8 random bytes, and the one value that equals p is drawn again, so every
-share is exactly uniform. With a single SRV record there is only one share, which equals the data,
-so the server sees everything; publish at least two records.
+| Item | Shared data | DPF key pair for |
+|---|---|---|
+| Body | its UTF-8 text | SHA-256 of the text |
+| Attachment | `[name field, 256 bytes][file content]` | SHA-256 of the file content |
 
-**What is shared.** The body as UTF-8 text, and each attachment as
-`[2-byte name length][file name, UTF-8][file content]`, so attachment names are hidden too. Each is
-shared separately, with fresh randomness.
+The name field is `[zero padding][file name, UTF-8, at most 254 bytes][2-byte name length]`,
+always 256 bytes. The file always starts at offset 256, and the name always ends at byte 253, so
+the extension is at a known position (`.pdf` is bytes 250 to 253) for the file-type checks, while
+the name and its length stay hidden. A longer name is shortened, keeping its extension. When
+rebuilding, the padding must be zeros and the name must contain none, so a changed length shows. Each item is shared
+separately, with fresh randomness.
+
+**DPF keys.** For the body and each attachment, the add-in makes a pair of keys for a
+distributed point function (`Dpf.cs`: the Boyle–Gilboa–Ishai construction, 256-bit inputs,
+outputs mod 2^61 − 1, AES-128 as the PRG) for the point "1 at the item's SHA-256, 0 everywhere
+else". Key 1 goes in share 1 and key 2 in share 2; with more servers, the other shares carry none.
+Each key alone looks random, so a relay learns nothing about the hash. Later stages let the relays
+evaluate their keys at every hash on a public list: the two sums are shares of "this file is on
+the list" (stage 5). A key is 4,381 bytes.
+
+**The key check.** When rebuilding, the add-in evaluates both keys at the SHA-256 of what it
+rebuilt; they must give 1. Adding byte shares mod 256 always gives *some* bytes, so this is how it
+notices a share a relay changed, shares of different messages, or keys the sender made for other
+content (to hide a file from the stage 5 lookup). Such a message isn't rebuilt: its chunks get the
+category "MPC: failed malware checks" and go to Junk Email, like a failed malware check. The name
+field isn't covered by the keys (the attachment's hash is of the file alone, so it matches
+malware lists).
 
 **Share files.** Each email-share has `smilies-body.bin` and one `smilies-att-<k>.bin` per attachment
 (k = 1, 2, …). Each file (all integers little-endian):
@@ -258,27 +307,35 @@ shared separately, with fresh randomness.
 | Offset | Size | Field |
 |---|---|---|
 | 0 | 4 | `SMLS` |
-| 4 | 1 | Format version, `1` |
+| 4 | 1 | Format version, `2` |
 | 5 | 1 | Kind: `1` body, `2` attachment |
-| 6 | 1 | Field: `1` = Z_p, p = 2^61 − 1 |
+| 6 | 1 | Ring: `2` = Z_256 |
 | 7 | 1 | Form: `0` = full share |
 | 8 | 2 | Attachment number k (0 for the body) |
 | 10 | 8 | Length L of the shared data in bytes |
-| 18 | 8 × ⌈L/7⌉ | The share: one 8-byte element per 7 bytes of data |
+| 18 | L | The share: one byte per byte of data |
+| 18 + L | 4 | Length K of this server's DPF key (0 if it has none) |
+| 22 + L | K | The DPF key |
 
-The first 18 bytes follow the SMILIES Thunderbird spec, so both clients can share one format.
+Shares carry `X-MPC-Scheme: additive-b256`. The first 18 bytes follow the SMILIES Thunderbird spec.
+
+**Format v1 (still read).** Earlier versions packed 7 bytes into one number mod p = 2^61 − 1
+(`PrimeField.cs`), shared those numbers (format version `1`, ring `1`, 8 bytes per number,
+`X-MPC-Scheme: additive-p61`), and shared each attachment as `[2-byte name length][name][content]`.
+The add-in still rejoins such messages; it no longer sends them. The field mod 2^61 − 1 is still
+used for the malware-check verdict shares.
 
 **What the servers still see.** Sender, recipients, subject, date, the number of attachments and the
-size of each shared item (to within 7 bytes). The protection is against each MPC relay on its own:
-every share is still addressed to the recipient, so the server that finally stores the recipient's
-mailbox receives all N shares, as do relays that collude. Each email-share is about 8/7 of the original size,
-so N servers carry about N times the original traffic.
+exact size of each shared item (the file size plus 256 bytes for the name field). The protection is against each MPC
+relay on its own: every share is still addressed to the recipient, so the server that finally
+stores the recipient's mailbox receives all N shares, as do relays that collude. Each email-share is
+about the size of the original (plus 4.4 KB of DPF key per item in shares 1 and 2), so N servers
+carry about N times the original traffic.
 
-**Checks when combining.** Every share must hold the body and the same set of attachments, with
-matching kinds and lengths; every element must be below p; and the rebuilt numbers must fit in 7
-bytes with zero padding. Shares of a different message almost never pass that last check, because a
-wrong total is a random field element. Received attachment names are made safe before being saved
-(no path separators, no `..`).
+**Checks when combining.** Every share must hold the body and the same set of attachments (apart
+from attachments the relays removed), with matching kinds, versions and lengths, and the DPF keys
+of every rebuilt item must give 1 at its SHA-256. Received attachment names are made safe before being saved (no path
+separators, no `..`).
 
 ## DNS and mail routing
 
@@ -325,11 +382,11 @@ These are deliberate. Most avoid failure cases in the current C code:
   other chunks.
 - **Secret sharing instead of splitting.** The C code sends each server a readable slice of the body
   and sends attachments in the clear on the last chunk. The add-in sends each server an additive
-  share of the whole body and of every attachment, marked with `X-MPC-Scheme: additive-p61`.
+  share of the whole body and of every attachment, marked with `X-MPC-Scheme: additive-b256`.
 
 ## Testing status
 
-- `tests/Mpc.Core.Tests`: 67 tests covering header formats, chunk sizes against the C formula,
+- `tests/Mpc.Core.Tests`: 93 tests covering header formats, chunk sizes against the C formula,
   UTF-8 boundaries, header parsing and rewriting, grouping (out of order, incomplete, duplicates),
   SRV lookups against an in-process DNS server over UDP and TCP (including NXDOMAIN, SERVFAIL and
   timeouts), and secret sharing: field arithmetic, packing, sharing and reconstruction for 1 to 5
@@ -340,7 +397,15 @@ These are deliberate. Most avoid failure cases in the current C code:
   (forged chunk, a forged pass next to the relay's real fail, a replayed chunk, results from the
   wrong relay, SPF without DKIM, a DKIM signature or DMARC result for another domain, different
   senders, missing results, a From: that isn't the envelope sender), and duplicates of a chunk (a replayed copy is kept and reported, a
-  passing copy is used even when a forged one comes first, identical copies are extras).
+  passing copy is used even when a forged one comes first, identical copies are extras); and phase 0
+  of the malware checks: format v2 (one share byte per byte, the file at a fixed offset, the name
+  length hidden, the extension at a fixed position, a broken name field rejected, long names
+  shortened, v1 messages still rejoined, removed attachments left out),
+  the DPF (β at the point and 0 one bit away or anywhere else, fresh keys each time, encoding and
+  its validation) and the key check (an altered share, shares of two messages, a missing key, keys
+  for other content, two keys of one kind, an unreadable key, one to three servers) and the `X-MPC-Malware` verdict (shares adding up to pass,
+  block or warn, the exact headers two lab relays wrote, missing or foreign headers, forged
+  headers, removed attachments, the banner).
 - The add-in code compiles against the .NET Framework 4.8 reference assemblies at C# 7.3.
 
 It **has not yet been run inside Outlook**. On first use, check these:
@@ -357,3 +422,5 @@ It **has not yet been run inside Outlook**. On first use, check these:
 6. With the lab's sender checks: every chunk shows three `Authentication-Results` lines from its
    entry relay, and the message is rejoined; with `RequireSenderChecks=false` on a lab built
    before them, messages still rejoin.
+7. With the lab's malware checks (phase 0): every chunk shows one `X-MPC-Malware` line from its
+   entry relay, and each `stub_verdict` gives the action in the table above.

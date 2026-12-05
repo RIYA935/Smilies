@@ -12,7 +12,7 @@ namespace MpcOutlookAddIn
     /// <para>
     /// For a message whose first To recipient's domain publishes _mpc1._tcp / _mpc2._tcp SRV
     /// records, the plain-text body and every attachment are split into additive secret shares
-    /// over Z_p (p = 2^61 - 1), one share per server. Each email-share carries a share of the
+    /// over Z_256 (one share byte per byte, format v2), one share per server. Each email-share carries a share of the
     /// body and of every attachment as .bin files, with a placeholder body. The message is
     /// saved first, and every share is sent as a copy of the saved message (the message open
     /// in the editor isn't changed, because Outlook would overwrite those changes with the

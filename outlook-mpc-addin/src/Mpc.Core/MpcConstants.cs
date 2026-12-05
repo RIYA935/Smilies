@@ -41,6 +41,18 @@ namespace Mpc.Core
         /// </summary>
         public const string SchemeAdditiveP61 = "additive-p61";
 
+        /// <summary>
+        /// X-MPC-Scheme value for format v2, what the add-in sends: additive secret sharing over
+        /// Z_256, one share byte per data byte, so the MPC relays can check byte ranges.
+        /// </summary>
+        public const string SchemeAdditiveB256 = "additive-b256";
+
+        /// <summary>
+        /// X-MPC-Malware: the malware-check verdict an MPC relay added to its chunk, named after
+        /// that relay as Authentication-Results is ("relay.example; v=1; id=...; result=...").
+        /// </summary>
+        public const string HeaderMalware = "X-MPC-Malware";
+
         /// <summary>MAX_MPC_SERVERS in mpc.h: the most SRV records (and so chunks) used.</summary>
         public const int MaxMpcServers = 2;
 

@@ -18,6 +18,7 @@ namespace Mpc.Core
             DnsServers = string.Empty;
             DnsTimeoutMs = 2000;
             RequireSenderChecks = true;
+            UseMalwareChecks = true;
         }
 
         /// <summary>Split every outgoing message whose recipient domain publishes _mpcN SRV records.</summary>
@@ -43,6 +44,14 @@ namespace Mpc.Core
         /// don't record Authentication-Results, such as a lab built before stage 1.
         /// </summary>
         public bool RequireSenderChecks { get; set; }
+
+        /// <summary>
+        /// Act on the malware-check verdict the MPC relays add (X-MPC-Malware): block to Junk Email,
+        /// warn with a banner. Turn off for relays that don't run the malware checks yet, or every
+        /// message gets an "unchecked" banner. Attachments the relays removed (removed=) are left
+        /// out either way, since their shares are gone and they can't be rebuilt.
+        /// </summary>
+        public bool UseMalwareChecks { get; set; }
 
         public static MpcSettings Load(string path)
         {
@@ -80,6 +89,8 @@ namespace Mpc.Core
                 "DnsTimeoutMs=" + DnsTimeoutMs.ToString(CultureInfo.InvariantCulture),
                 "# Rejoin only messages whose chunks all passed the sender checks (SPF, DKIM, DMARC at their MPC relay)",
                 "RequireSenderChecks=" + Format(RequireSenderChecks),
+                "# Act on the malware-check verdict from the MPC relays (X-MPC-Malware); removed attachments are left out either way",
+                "UseMalwareChecks=" + Format(UseMalwareChecks),
             };
             File.WriteAllLines(path, lines.ToArray(), new UTF8Encoding(false));
         }
@@ -108,6 +119,9 @@ namespace Mpc.Core
                     break;
                 case "requiresenderchecks":
                     RequireSenderChecks = ParseBool(value, RequireSenderChecks);
+                    break;
+                case "usemalwarechecks":
+                    UseMalwareChecks = ParseBool(value, UseMalwareChecks);
                     break;
             }
         }

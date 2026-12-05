@@ -18,10 +18,14 @@ namespace MpcOutlookAddIn
         public int Waiting;
         public int Failed;
         public int FailedSenderChecks;
+        public int FailedMalwareChecks;
+        public int MalwareWarnings;
         public int SuspiciousDuplicates;
         public int SkippedFlagged;
         public readonly List<string> WaitingDetails = new List<string>();
         public readonly List<string> SenderCheckDetails = new List<string>();
+        public readonly List<string> MalwareDetails = new List<string>();
+        public readonly List<string> MalwareWarningDetails = new List<string>();
         public readonly List<string> SuspiciousDetails = new List<string>();
 
         public override string ToString()
@@ -40,6 +44,17 @@ namespace MpcOutlookAddIn
                 lines.Add(FailedSenderChecks + " message(s) failed the sender checks and were not rejoined. Their chunks were moved to Junk Email, in the category \"" +
                           OutlookMpcReceiver.SuspiciousCategory + "\", and won't be listed again (remove the category to check them again):");
                 lines.AddRange(SenderCheckDetails.Take(10).Select(d => "  • " + d));
+            }
+            if (FailedMalwareChecks > 0)
+            {
+                lines.Add(FailedMalwareChecks + " message(s) failed the malware checks and were not rejoined. Their chunks were moved to Junk Email, in the category \"" +
+                          OutlookMpcReceiver.MalwareCategory + "\", and won't be listed again (remove the category to check them again):");
+                lines.AddRange(MalwareDetails.Take(10).Select(d => "  • " + d));
+            }
+            if (MalwareWarnings > 0)
+            {
+                lines.Add(MalwareWarnings + " rejoined message(s) carry a malware-check warning (category \"" + OutlookMpcReceiver.MalwareWarningCategory + "\"):");
+                lines.AddRange(MalwareWarningDetails.Take(10).Select(d => "  • " + d));
             }
             if (SuspiciousDuplicates > 0)
             {
@@ -79,8 +94,9 @@ namespace MpcOutlookAddIn
     /// marked as rejoined and moved to Deleted Items. The content is rebuilt in one of two ways:
     /// </para>
     /// <list type="bullet">
-    /// <item>X-MPC-Scheme "additive-p61" (sent by this add-in): the .bin share files of every
-    /// piece are added up mod p to rebuild the body and the attachments.</item>
+    /// <item>X-MPC-Scheme "additive-b256" (sent by this add-in) or "additive-p61" (older
+    /// versions): the .bin share files of every piece are added up (mod 256 or mod p) to rebuild
+    /// the body and the attachments, leaving out any attachment the MPC relays removed.</item>
     /// <item>No X-MPC-Scheme (sent by mailutils): the body slices are joined in order and the
     /// attachments copied from the other pieces.</item>
     /// </list>
@@ -96,6 +112,12 @@ namespace MpcOutlookAddIn
 
         /// <summary>Outlook category given to duplicate chunks that failed the sender checks.</summary>
         internal const string SuspiciousCategory = "MPC: failed sender checks";
+
+        /// <summary>Outlook category given to the chunks of a message the malware checks blocked.</summary>
+        internal const string MalwareCategory = "MPC: failed malware checks";
+
+        /// <summary>Outlook category given to a rejoined message with a malware-check warning.</summary>
+        internal const string MalwareWarningCategory = "MPC: malware check warning";
 
         private readonly Outlook.Application _application;
         private readonly Func<MpcSettings> _settings;
@@ -122,7 +144,7 @@ namespace MpcOutlookAddIn
                     try
                     {
                         var mail = entry as Outlook.MailItem;
-                        if (mail != null && HasCategory(mail.Categories, SuspiciousCategory)) report.SkippedFlagged++;
+                        if (mail != null && (HasCategory(mail.Categories, SuspiciousCategory) || HasCategory(mail.Categories, MalwareCategory))) report.SkippedFlagged++;
                         ReceivedChunk<ChunkRef> chunk = mail == null ? null : ReadChunk(mail);
                         if (chunk != null) chunks.Add(chunk);
                     }
@@ -169,16 +191,57 @@ namespace MpcOutlookAddIn
                         report.FailedSenderChecks++;
                         report.SenderCheckDetails.Add("\"" + group.Chunks[0].Item.Subject + "\": " + check.Problems[0]);
                         AddInLog.Write("Not rejoining X-MPC-ID " + group.MpcId + ": sender checks failed: " + string.Join("; ", check.Problems));
-                        FlagFailed(found, storeId);
+                        FlagFailed(found, storeId, SuspiciousCategory);
+                        continue;
+                    }
+                }
+
+                // Malware checks (phase 0: the relays' MPC job is still a stub): the verdict the MPC
+                // relays added to each chunk (X-MPC-Malware). Block: not rejoined, chunks to Junk
+                // Email. Warn or unchecked: rejoined with a banner and a category. Attachments the
+                // relays removed are left out and named in the banner. With UseMalwareChecks off,
+                // only that last part applies: removed attachments are gone from the chunks, so they
+                // are left out whatever the setting.
+                MalwareVerdict verdict = null;
+                bool useMalwareChecks = _settings().UseMalwareChecks;
+                string banner = null;
+                if (group.IsAdditiveShares)
+                {
+                    verdict = MalwareChecks.Evaluate(group);
+                    banner = MalwareChecks.Banner(verdict, !useMalwareChecks);
+                    AddInLog.Write("Malware checks for X-MPC-ID " + group.MpcId + ": " + verdict.Action +
+                                   (verdict.Checks.Length > 0 ? " (checks: " + verdict.Checks + ")" : string.Empty) +
+                                   (verdict.Notes.Count > 0 ? ": " + string.Join("; ", verdict.Notes) : string.Empty) +
+                                   (useMalwareChecks ? string.Empty : " (UseMalwareChecks is off: only removed attachments are left out)"));
+                    if (useMalwareChecks && verdict.Action == MalwareAction.Block)
+                    {
+                        report.FailedMalwareChecks++;
+                        report.MalwareDetails.Add("\"" + group.Chunks[0].Item.Subject + "\": " + (verdict.Notes.Count > 0 ? verdict.Notes[0] : "blocked"));
+                        FlagFailed(found, storeId, MalwareCategory);
                         continue;
                     }
                 }
 
                 try
                 {
-                    Rejoin(group, storeId);
+                    Rejoin(group, storeId, verdict, banner, useMalwareChecks);
                     report.Rejoined++;
+                    if (banner != null && useMalwareChecks)
+                    {
+                        report.MalwareWarnings++;
+                        report.MalwareWarningDetails.Add("\"" + group.Chunks[0].Item.Subject + "\": " + string.Join("; ", verdict.Notes));
+                    }
                     if (selection != null) KeepSuspicious(selection, storeId, report);
+                }
+                catch (ShareCheckException ex)
+                {
+                    // The DPF keys show the rebuilt content isn't what the sender shared: a share
+                    // was changed, or the keys are for other content. Treated like a failed
+                    // malware check, so it is reported once and not retried on every pass.
+                    report.FailedMalwareChecks++;
+                    report.MalwareDetails.Add("\"" + group.Chunks[0].Item.Subject + "\": " + ex.Message);
+                    AddInLog.Write("Rejoining X-MPC-ID " + group.MpcId + " failed the share check", ex);
+                    FlagFailed(found, storeId, MalwareCategory);
                 }
                 catch (Exception ex)
                 {
@@ -189,6 +252,7 @@ namespace MpcOutlookAddIn
 
             AddInLog.Write("Rejoin pass on \"" + folder.Name + "\": scanned " + report.Scanned + ", chunks " + report.ChunksFound +
                            ", rejoined " + report.Rejoined + ", waiting " + report.Waiting + ", failed sender checks " + report.FailedSenderChecks +
+                           ", failed malware checks " + report.FailedMalwareChecks + ", malware warnings " + report.MalwareWarnings +
                            ", suspicious duplicates " + report.SuspiciousDuplicates +
                            ", skipped (already failed) " + report.SkippedFlagged +
                            ", failed " + report.Failed + ".");
@@ -198,8 +262,8 @@ namespace MpcOutlookAddIn
         private static ReceivedChunk<ChunkRef> ReadChunk(Outlook.MailItem mail)
         {
             if (OutlookMpc.IsRejoined(mail)) return null;
-            // Already failed the sender checks: dealt with, until the user removes the category.
-            if (HasCategory(mail.Categories, SuspiciousCategory)) return null;
+            // Already failed the sender or malware checks: dealt with, until the user removes the category.
+            if (HasCategory(mail.Categories, SuspiciousCategory) || HasCategory(mail.Categories, MalwareCategory)) return null;
 
             string headers = OutlookMpc.GetTransportHeaders(mail);
             if (string.IsNullOrEmpty(headers) ||
@@ -211,7 +275,10 @@ namespace MpcOutlookAddIn
             return MpcCoalescer.TryReadChunk(new ChunkRef(mail.EntryID, mail.Subject), headers);
         }
 
-        private void Rejoin(ChunkGroup<ChunkRef> group, string storeId)
+        /// <param name="verdict">The malware-check verdict: its removed attachments are left out. Null for messages without additive shares.</param>
+        /// <param name="banner">Text to put above the body (removed attachments, warnings), or null.</param>
+        /// <param name="addCategory">Give the rejoined message the malware-warning category when there is a banner.</param>
+        private void Rejoin(ChunkGroup<ChunkRef> group, string storeId, MalwareVerdict verdict, string banner, bool addCategory)
         {
             IReadOnlyList<ReceivedChunk<ChunkRef>> parts = group.Chunks;
             string firstId = parts[0].Item.EntryId;
@@ -230,7 +297,7 @@ namespace MpcOutlookAddIn
                     .Select(p => WithChunk(p.Item.EntryId, storeId, "read share files",
                         m => (IReadOnlyList<MailFile>)OutlookMpc.ReadAttachments(m, SharedMessage.IsShareFileName)))
                     .ToList();
-                rebuilt = SharedMessage.Combine(filesPerShare);
+                rebuilt = SharedMessage.Combine(filesPerShare, verdict == null ? null : verdict.Removed);
             }
             else if (group.Scheme != null)
             {
@@ -249,8 +316,12 @@ namespace MpcOutlookAddIn
                 {
                     // The copy carries piece 1's share files; replace them with the real files.
                     OutlookMpc.RemoveAttachmentsFrom(merged, 1);
-                    merged.Body = rebuilt.Body;
+                    merged.Body = (banner ?? string.Empty) + rebuilt.Body;
                     OutlookMpc.AddAttachments(merged, rebuilt.Attachments);
+                    if (banner != null && addCategory)
+                    {
+                        merged.Categories = AddCategory(merged.Categories, MalwareWarningCategory);
+                    }
                 }
                 else
                 {
@@ -356,28 +427,29 @@ namespace MpcOutlookAddIn
         }
 
         /// <summary>
-        /// Gives every chunk of a message that failed the sender checks (and any copies of them) the
-        /// <see cref="SuspiciousCategory"/> category. Chunks with it are skipped from then on, so the
+        /// Gives every chunk of a message that failed the sender checks or the malware checks (and
+        /// any copies of them) <paramref name="category"/> (<see cref="SuspiciousCategory"/> or
+        /// <see cref="MalwareCategory"/>). Chunks with it are skipped from then on, so the
         /// message is reported once; removing the category makes the add-in check it again. The
         /// chunks are moved to the account's Junk Email folder (kept, not deleted) and aren't marked
         /// rejoined.
         /// </summary>
-        private void FlagFailed(ChunkGroup<ChunkRef> group, string storeId)
+        private void FlagFailed(ChunkGroup<ChunkRef> group, string storeId, string category)
         {
             foreach (ReceivedChunk<ChunkRef> part in group.Chunks.Concat(group.Extras))
             {
                 try
                 {
-                    WithChunk(part.Item.EntryId, storeId, "mark a chunk that failed the sender checks", m =>
+                    WithChunk(part.Item.EntryId, storeId, "mark a chunk that failed the checks", m =>
                     {
-                        m.Categories = AddCategory(m.Categories, SuspiciousCategory);
+                        m.Categories = AddCategory(m.Categories, category);
                         m.Save();
                         return MoveToJunk(m);
                     });
                 }
                 catch (Exception ex)
                 {
-                    AddInLog.Write("Could not mark a chunk that failed the sender checks", ex);
+                    AddInLog.Write("Could not mark a chunk that failed the checks", ex);
                 }
             }
         }

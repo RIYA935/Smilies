@@ -18,7 +18,9 @@
 #             2525. Sender checks, on port 25 only: refuses clients on the lab
 #             blocklist, removes any Authentication-Results the sender wrote, checks SPF, DKIM
 #             and DMARC, and records the results in Authentication-Results (it tags; it doesn't
-#             reject).
+#             reject). Malware checks (phase 0), on port 25 only: mpc-check, an after-queue
+#             content filter, runs the MPC job with the domain's other entry relay (port 2600)
+#             and adds X-MPC-Malware to each chunk; the job is a stub for now.
 set -euo pipefail
 
 ROLE='${role}'
@@ -34,6 +36,7 @@ LAB_DNS_LISTEN='${lab_dns_listen}'
 LAB_DNS_DOMAINS='${lab_dns_domains}'
 DKIM_SELECTOR='${dkim_selector}'
 RELAY_ADDRESSES='${relay_addresses}'
+CHECK_PAIRS='${check_pairs}'
 
 export DEBIAN_FRONTEND=noninteractive
 log() { echo "[mpc-lab] $*"; }
@@ -164,6 +167,7 @@ EOF
   # unchanged, keeping the entry relay's results.
   cat > /etc/postfix/strip_authentication_results <<'EOF'
 /^Authentication-Results:/ IGNORE
+/^X-MPC-Malware:/ IGNORE
 EOF
   { echo "# The MPC relays: the only clients allowed on port 2525."; echo "$RELAY_ADDRESSES" | tr ',' '\n' | sed 's/$/ OK/'; } > /etc/postfix/mpc-relay-peers
   postconf -M \
@@ -198,6 +202,49 @@ EOF
     "smtpd_client_restrictions=check_client_access cidr:/etc/postfix/mpc-blocklist" \
     "non_smtpd_milters=" \
     "milter_default_action=tempfail"
+
+  # --- Malware checks (phase 0) ---------------------------------------------------------------
+  # Mail arriving on port 25 goes through mpc-check, an after-queue content filter (the way
+  # amavisd-new runs antivirus): Postfix accepts the chunk at once and hands it over. mpc-check
+  # removes any X-MPC-Malware the sender wrote, waits (up to 10 minutes) until the domain's other
+  # entry relay has the chunk with the same X-MPC-ID, runs the MPC job with it on port 2600, adds
+  # X-MPC-Malware, removes any attachment the job says to, and passes the chunk back to Postfix
+  # with sendmail (the pickup service has no content filter, so it isn't checked twice). Mail
+  # that isn't a chunk for a domain this relay checks goes straight back. Phase 0: the job is a
+  # stub returning shares of stub_verdict in /etc/mpc-check.conf (pass; or warn, block,
+  # unchecked, remove:N to test the add-in; restart mpc-check after changing it).
+  id mpccheck >/dev/null 2>&1 || useradd --system --no-create-home --home-dir /nonexistent --shell /usr/sbin/nologin mpccheck
+  install -d -o mpccheck -g mpccheck -m 0750 /var/spool/mpc-check
+  cat > /usr/local/sbin/mpc-check <<'MPCCHECK'
+${mpc_check_script}
+MPCCHECK
+  chmod 0755 /usr/local/sbin/mpc-check
+  {
+    printf '[mpc-check]\nname = %s\nlisten = 0.0.0.0:2600\nspool = /var/spool/mpc-check\n' "$FQDN"
+    printf 'partner_wait_seconds = 600\njob_limit_seconds = 300\n'
+    printf '; pass | warn | block | unchecked | remove:N (attachment number), to test the add-in\nstub_verdict = pass\n'
+    echo "$CHECK_PAIRS" | while read -r d peer addr role; do
+      [ -n "$d" ] || continue
+      printf '\n[domain %s]\npeer = %s\npeer_address = %s\npeer_port = 2600\nrole = %s\n' "$d" "$peer" "$addr" "$role"
+    done
+  } > /etc/mpc-check.conf
+  cat > /etc/systemd/system/mpc-check.service <<'UNIT'
+[Unit]
+Description=MPC lab: malware checks with the peer relay (phase 0 stub)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+User=mpccheck
+Group=mpccheck
+ExecStart=/usr/bin/python3 /usr/local/sbin/mpc-check serve
+Restart=on-failure
+
+[Install]
+WantedBy=multi-user.target
+UNIT
+  postconf -M 'mpccheck/unix=mpccheck unix - n n - 10 pipe user=mpccheck null_sender=<> argv=/usr/local/sbin/mpc-check enqueue -f $${sender} -- $${recipient}'
+  postconf -P "smtp/inet/content_filter=mpccheck:dummy"
 else
   postconf -e \
     "myorigin=\$mydomain" \
@@ -207,6 +254,7 @@ else
   # The rule from postfix-3.6.4/etc/postfix/header_checks in sriramsm77/mpcompc: route each
   # chunk through the relay named in its X-MPC-Via header.
   cat > /etc/postfix/header_checks <<'EOF'
+/^X-MPC-Malware:/ IGNORE
 /^X-MPC-Via:(\s*)(\S+)(\s*)$/ FILTER smtp:$2
 EOF
 
@@ -343,14 +391,19 @@ EOF
   # Authentication-Results, so a server that sends chunks straight here, past the relays, can't
   # bring results of its own (the checks above then add this server's own). Submission uses
   # mpccleanup, so neither applies to mail users send.
+  # The malware-check verdict (X-MPC-Malware) is handled the same way.
   cat > /etc/postfix/inbound_header_checks <<'EOF'
 if /^Authentication-Results:/
 !/^Authentication-Results:[[:space:]]*(${provider_ids_regex})[[:space:]]*;/ IGNORE
+endif
+if /^X-MPC-Malware:/
+!/^X-MPC-Malware:[[:space:]]*(${provider_ids_regex})[[:space:]]*;/ IGNORE
 endif
 EOF
   postconf -e "header_checks=regexp:/etc/postfix/inbound_header_checks"
   cat > /etc/postfix/strip_authentication_results <<'EOF'
 /^Authentication-Results:/ IGNORE
+/^X-MPC-Malware:/ IGNORE
 EOF
   { echo "# The MPC relays: the only clients allowed on port 2525."; echo "$RELAY_ADDRESSES" | tr ',' '\n' | sed 's/$/ OK/'; } > /etc/postfix/mpc-relay-peers
   postconf -M \
@@ -395,6 +448,7 @@ postfix check
 opendkim -n -x /etc/opendkim.conf
 opendmarc -n -c /etc/opendmarc.conf
 [ "$ROLE" != "mailhost" ] || /usr/bin/python3 -c "import Milter"
+[ "$ROLE" != "relay" ] || /usr/bin/python3 -c "import ast, sys; ast.parse(open(sys.argv[1]).read())" /usr/local/sbin/mpc-check
 
 systemctl restart systemd-resolved
 if [ "$RUN_LAB_DNS" = "yes" ]; then
@@ -414,6 +468,11 @@ if [ "$ROLE" = "mailhost" ]; then
   systemctl daemon-reload
   systemctl enable mpc-fromcheck
   systemctl restart mpc-fromcheck
+fi
+if [ "$ROLE" = "relay" ]; then
+  systemctl daemon-reload
+  systemctl enable mpc-check
+  systemctl restart mpc-check
 fi
 systemctl enable postfix
 systemctl restart postfix

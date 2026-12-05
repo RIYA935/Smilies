@@ -5,7 +5,9 @@ using System.Security.Cryptography;
 namespace Mpc.Core
 {
     /// <summary>
-    /// Additive secret sharing over Z_p (see <see cref="PrimeField"/>).
+    /// Additive secret sharing: over Z_256, one share per byte (format v2, what the add-in
+    /// sends), and over Z_p (see <see cref="PrimeField"/>), 7 bytes per element (format v1,
+    /// still read so older messages can be rejoined).
     /// <para>
     /// A secret x is split into n shares s_1..s_n with s_1..s_{n-1} uniformly random and
     /// s_n = x - (s_1 + ... + s_{n-1}) mod p. Any n - 1 shares are uniformly random and say
@@ -137,6 +139,54 @@ namespace Mpc.Core
                 }
             }
             return data;
+        }
+
+        /// <summary>
+        /// Format v2: splits bytes into <paramref name="shareCount"/> byte shares mod 256. Every
+        /// share but the last is uniformly random bytes; the last makes them add up (mod 256) to
+        /// the data. Any shareCount - 1 shares are uniformly random and say nothing about the
+        /// data. Each share is exactly as long as the data, and the MPC relays can read any byte
+        /// range of it at a known position.
+        /// </summary>
+        public static byte[][] SplitBytes(byte[] data, int shareCount, RandomNumberGenerator rng)
+        {
+            if (data == null) throw new ArgumentNullException("data");
+            if (shareCount < 1) throw new ArgumentOutOfRangeException("shareCount", "At least one share is required.");
+            if (rng == null) throw new ArgumentNullException("rng");
+
+            var shares = new byte[shareCount][];
+            var last = (byte[])data.Clone();
+            for (int i = 0; i < shareCount - 1; i++)
+            {
+                var random = new byte[data.Length];
+                rng.GetBytes(random);
+                shares[i] = random;
+                for (int j = 0; j < last.Length; j++) last[j] = unchecked((byte)(last[j] - random[j]));
+            }
+            shares[shareCount - 1] = last;
+            return shares;
+        }
+
+        /// <summary>Format v2: adds byte shares, byte by byte, mod 256.</summary>
+        public static byte[] ReconstructBytes(IReadOnlyList<byte[]> shares)
+        {
+            if (shares == null || shares.Count == 0) throw new ArgumentException("At least one share is required.", "shares");
+
+            int length = shares[0] == null ? -1 : shares[0].Length;
+            foreach (byte[] share in shares)
+            {
+                if (share == null || share.Length != length)
+                {
+                    throw new FormatException("The shares have different lengths, so they are not shares of the same data.");
+                }
+            }
+
+            var result = new byte[length];
+            foreach (byte[] share in shares)
+            {
+                for (int j = 0; j < length; j++) result[j] = unchecked((byte)(result[j] + share[j]));
+            }
+            return result;
         }
 
         /// <summary>Uniformly random field elements from a cryptographic random number generator.</summary>

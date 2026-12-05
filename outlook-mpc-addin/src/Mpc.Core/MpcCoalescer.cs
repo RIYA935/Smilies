@@ -8,7 +8,8 @@ namespace Mpc.Core
     public sealed class ReceivedChunk<T>
     {
         public ReceivedChunk(T item, string mpcId, ChunkValue chunk, string via, string scheme = null,
-            string from = null, IReadOnlyList<AuthenticationResults> authenticationResults = null, string returnPath = null)
+            string from = null, IReadOnlyList<AuthenticationResults> authenticationResults = null, string returnPath = null,
+            IReadOnlyList<string> malwareHeaders = null)
         {
             Item = item;
             MpcId = mpcId;
@@ -18,6 +19,7 @@ namespace Mpc.Core
             From = from;
             AuthenticationResults = authenticationResults ?? new AuthenticationResults[0];
             ReturnPath = returnPath;
+            MalwareHeaders = malwareHeaders ?? new string[0];
         }
 
         public T Item { get; private set; }
@@ -39,6 +41,9 @@ namespace Mpc.Core
         /// delivered the chunk (Postfix drops any Return-Path a sender wrote). Null if there was none.
         /// </summary>
         public string ReturnPath { get; private set; }
+
+        /// <summary>Every X-MPC-Malware header on the chunk, for <see cref="MalwareChecks"/>.</summary>
+        public IReadOnlyList<string> MalwareHeaders { get; private set; }
     }
 
     /// <summary>All the chunks that share one X-MPC-ID.</summary>
@@ -100,7 +105,11 @@ namespace Mpc.Core
         /// <summary>True when the chunks are additive shares (see <see cref="SharedMessage"/>).</summary>
         public bool IsAdditiveShares
         {
-            get { return string.Equals(Scheme, MpcConstants.SchemeAdditiveP61, StringComparison.OrdinalIgnoreCase); }
+            get
+            {
+                return string.Equals(Scheme, MpcConstants.SchemeAdditiveB256, StringComparison.OrdinalIgnoreCase) ||
+                       string.Equals(Scheme, MpcConstants.SchemeAdditiveP61, StringComparison.OrdinalIgnoreCase);
+            }
         }
 
         public IEnumerable<int> MissingChunkNumbers
@@ -123,7 +132,7 @@ namespace Mpc.Core
         /// not an MPC chunk: no X-MPC-ID, a rejoined message ("[000/000]"), an unreadable
         /// X-MPC-Chunk, or no X-MPC-Via (mail.c treats the last case as an error and skips it).
         /// It also keeps the From: header and every Authentication-Results header, for
-        /// <see cref="SenderChecks"/>.
+        /// <see cref="SenderChecks"/>, and every X-MPC-Malware header, for <see cref="MalwareChecks"/>.
         /// </summary>
         public static ReceivedChunk<T> TryReadChunk<T>(T item, string rawHeaders)
         {
@@ -141,7 +150,8 @@ namespace Mpc.Core
             return new ReceivedChunk<T>(item, id.Trim(), chunk, via, scheme,
                 InternetHeaders.GetFirst(rawHeaders, "From"),
                 Mpc.Core.AuthenticationResults.FromHeaders(rawHeaders),
-                InternetHeaders.GetFirst(rawHeaders, "Return-Path"));
+                InternetHeaders.GetFirst(rawHeaders, "Return-Path"),
+                InternetHeaders.GetAll(rawHeaders, MpcConstants.HeaderMalware));
         }
 
         /// <summary>

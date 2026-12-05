@@ -21,6 +21,11 @@
 # SPF, DKIM, DMARC) where it enters the recipient's MPC relays, which record the results in
 # Authentication-Results; the recipient's mail server keeps only its own relays' results; the
 # Outlook add-in rejoins a message only when every chunk passed.
+#
+# Malware checks (phase 0): a mail domain's two entry relays (relay-a and relay-b for blue.mpc)
+# hold the two shares of each chunk, so they run the checks together (port 2600) as an
+# after-queue content filter, and add X-MPC-Malware to each chunk. The MPC job is a stub that
+# returns shares of "pass" (or of a verdict set for testing) until stages 2 to 9 are built.
 # Mail between the servers stays on private addresses inside the VPC.
 # All lab names (green.mpc, blue.mpc, provider-a.test .. provider-d.test) exist only in the lab DNS; the servers
 # never ask the internet about them.
@@ -175,6 +180,23 @@ locals {
   # Authentication-Results its mail server keeps on incoming mail.
   provider_ids_regex = {
     for d in keys(local.mpc_srv) : d => join("|", [for r in local.mpc_srv[d] : replace(local.hosts[r].fqdn, ".", "\\.")])
+  }
+
+  # Malware checks (phase 0). A mail domain's two entry relays (its _mpc1 and _mpc2 relays)
+  # hold the two shares of each chunk sent to it, so they are the pair that runs the MPC job,
+  # talking to each other on port 2600. The _mpc1 relay has role A and drives the job. One line
+  # per domain a relay checks: "<domain> <peer name> <peer address> <role>".
+  check_peer = {
+    for k, h in local.hosts : k => {
+      for d, relays in local.mpc_srv : d => relays[1 - index(relays, k)]
+      if contains(relays, k) && length(relays) == 2
+    } if h.role == "relay"
+  }
+  check_pairs = {
+    for k, peers in local.check_peer : k => join("\n", [
+      for d in sort(keys(peers)) :
+      "${d} ${local.hosts[peers[d]].fqdn} ${local.private_ip[peers[d]]} ${local.mpc_srv[d][0] == k ? "A" : "B"}"
+    ])
   }
 
   az   = sort(data.aws_ec2_instance_type_offerings.this.locations)[0]
@@ -459,6 +481,10 @@ resource "aws_instance" "lab" {
     provider_ids_regex = lookup(local.provider_ids_regex, each.value.domain, "")
     relay_addresses    = local.relay_addresses
     blocked_cidrs      = var.blocked_cidrs
+
+    # Malware checks (phase 0)
+    check_pairs      = lookup(local.check_pairs, each.key, "")
+    mpc_check_script = each.value.role == "relay" ? file("${path.module}/templates/mpc-check.py") : ""
   }))
   user_data_replace_on_change = true
 

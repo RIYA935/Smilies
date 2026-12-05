@@ -222,6 +222,66 @@ with `554 5.7.1 … Listed on the MPC lab blocklist`, and bob gets a bounce for 
 `systemctl status opendkim opendmarc` shows the checkers, and on a mail server
 `systemctl status mpc-fromcheck` the From: check.
 
+## Malware checks (phase 0)
+
+Phase 0 builds everything around the malware checks (stages 2 to 9 of the plan), with the MPC job
+itself replaced by a **stub that checks nothing**. A mail domain's two entry relays (relay-a and
+relay-b for mail to blue.mpc) each hold one share of every chunk, so they are the pair that runs
+the checks together:
+
+```
+alice ──► relay-a  (role A, chunk 1) ──► relay-c ──► mail.blue.mpc ──► Outlook add-in
+            ▲  port 2600: "have <X-MPC-ID>?", verdict shares
+            ▼
+alice ──► relay-b  (role B, chunk 2) ──► relay-d ──► mail.blue.mpc
+```
+
+| Server | What it does |
+|---|---|
+| Entry relays (port 25) | Postfix accepts the chunk at once and hands it to **mpc-check**, an after-queue content filter (`content_filter=mpccheck:dummy`, a pipe transport). mpc-check removes any `X-MPC-Malware` the sender wrote, keeps the chunk in `/var/spool/mpc-check` until the other relay has the chunk with the same `X-MPC-ID` (up to 10 minutes), runs the job with it on port 2600, adds `X-MPC-Malware`, removes any attachment the job says to, and passes the chunk back to Postfix with `sendmail` (pickup has no content filter, so it isn't checked twice). Mail that isn't a chunk for its domain goes straight back. |
+| Recipient's mail server | `X-MPC-Malware` is handled like `Authentication-Results`: on port 2525 (relays only) it keeps only its own domain's relays' headers; on port 25, and from its own users (port 587), it removes them all. |
+| Outlook add-in | Adds the two relays' shares (mod 2^61 - 1). Block: not rejoined, chunks moved to Junk Email with the category "MPC: failed malware checks". Warn or unchecked: rejoined with a banner and the category "MPC: malware check warning". Removed attachments are left out and named in the banner. Setting: `UseMalwareChecks`. |
+
+The header each relay adds (named after itself, like Authentication-Results):
+
+```
+X-MPC-Malware: relay.provider-a.test; v=1; id=<X-MPC-ID>; checks=none; removed=; result=<block share>,<warn share>
+```
+
+`checks=none` says the stub ran. `result` is this relay's share of two bits, block and warn: the
+two relays' shares add up (mod 2^61 - 1) to the verdict, which only the add-in learns.
+`result=unchecked` means the other relay's chunk didn't arrive in time.
+
+**Test the add-in's actions.** The stub returns shares of `stub_verdict` in `/etc/mpc-check.conf`.
+On **both** of the recipient's entry relays (relay-a and relay-b for mail to bob), set the same
+value and restart:
+
+```bash
+sudo sed -i 's/^stub_verdict = .*/stub_verdict = block/' /etc/mpc-check.conf
+sudo systemctl restart mpc-check
+```
+
+| stub_verdict | What bob's add-in does |
+|---|---|
+| `pass` (default) | rejoins normally, no banner |
+| `warn` | rejoins with a warning banner and the category "MPC: malware check warning" |
+| `block` | doesn't rejoin; chunks to Junk Email, category "MPC: failed malware checks" |
+| `unchecked` | rejoins with a "not checked for malware" banner |
+| `remove:1` | rejoins without attachment 1, and says so in the banner (send a message with an attachment) |
+
+**Partner down**: stop mpc-check on relay-b (`sudo systemctl stop mpc-check`) and send bob a
+message. Postfix still hands chunk 2 to relay-b's spool, but nobody answers relay-a on port 2600,
+so after 10 minutes relay-a passes chunk 1 on with `result=unchecked`. Start mpc-check on relay-b
+again: chunk 2, now older than 10 minutes, goes on unchecked too, and bob's add-in rejoins the
+message with the "not checked for malware" banner.
+
+**On a relay**: `sudo -u mpccheck mpc-check status` lists the chunks waiting;
+`journalctl -u mpc-check` shows each verdict (`passed on after 0.4s: …`); `grep mpccheck
+/var/log/mail.log` shows Postfix handing chunks over.
+
+**Tests without AWS** (from `lab/aws-opentofu`): `python3 -m unittest discover -s tests -v` runs
+two mpc-check daemons on 127.0.0.1 with a stand-in for sendmail.
+
 ## Troubleshooting
 
 | Symptom | Check |
@@ -233,6 +293,9 @@ with `554 5.7.1 … Listed on the MPC lab blocklist`, and bob gets a bounce for 
 | Mail held on a relay or a mail server with `451 4.7.1 Service unavailable - try again later` | A sender-check service is down: `systemctl status opendkim opendmarc` on that server (and `mpc-fromcheck` on a mail server) |
 | Outlook can't send: `553 5.7.1 The From: header must be your own address` | The account's From: address isn't its login@domain. Check the account's email address in Outlook |
 | The add-in says a message "failed the sender checks" | The reason is in its report and in `mpc.log`. A lab built before the sender checks doesn't add `Authentication-Results`: run `tofu apply`, or set `RequireSenderChecks=false` in the add-in's settings |
+| Chunks don't arrive, and `mpc-check status` on a relay lists them | The other relay's mpc-check isn't running or can't be reached on port 2600: `systemctl status mpc-check` and `journalctl -u mpc-check` on both. Chunks go on with `result=unchecked` after 10 minutes |
+| Postfix on a relay logs `relay=mpccheck … status=deferred` | mpc-check couldn't take the chunk (its spool or config): `journalctl -u mpc-check`, `/etc/mpc-check.conf`. Postfix keeps the chunk and retries |
+| Every rejoined message has a "not checked for malware" banner | The relays don't add `X-MPC-Malware` yet (a lab built before phase 0): run `tofu apply`, or set `UseMalwareChecks=false` in the add-in's settings |
 | `dkim=temperror` or `dkim=permerror (no key)` | The DKIM record: `tofu output -raw check_sender_records`, and `systemctl status systemd-resolved` on the relay |
 
 ## Cost and clean-up

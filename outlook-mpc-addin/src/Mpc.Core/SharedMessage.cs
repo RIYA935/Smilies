@@ -69,8 +69,25 @@ namespace Mpc.Core
     /// A message as plaintext (body and attachments), and its conversion to and from additive
     /// shares: one list of share files per MPC server.
     /// <para>
-    /// The body is shared as its UTF-8 bytes. Each attachment is shared as
-    /// [2-byte name length][name, UTF-8][file content], so its file name is hidden too.
+    /// Format v2 (sent): byte shares mod 256, so every byte of the shared data sits at a known
+    /// position in each share and the MPC relays can check byte ranges directly.
+    /// <list type="bullet">
+    /// <item>Body: its UTF-8 text.</item>
+    /// <item>Attachment: [name field, 256 bytes][file content]. The name field is [zero
+    /// padding][name, UTF-8, at most 254 bytes][2-byte name length], always 256 bytes: the file
+    /// starts at offset 256 and the name always ends at byte 253, so its extension is at a known
+    /// position (".pdf" is bytes 250 to 253), while the name and its length stay hidden.</item>
+    /// </list>
+    /// With two or more shares, shares 1 and 2 also carry a DPF key pair (<see cref="Dpf"/>) for
+    /// the SHA-256 of the body text, or of the file content, one key each. The MPC relays use them
+    /// to look the hash up (stage 5). When combining, both keys must give 1 at the SHA-256 of what
+    /// was rebuilt: adding byte shares mod 256 always gives some bytes, so this is how shares
+    /// that were changed or don't belong together, or keys for other content, are noticed
+    /// (<see cref="ShareCheckException"/>).
+    /// </para>
+    /// <para>
+    /// Format v1 (still read): 7 bytes per field element mod 2^61 - 1; the body as UTF-8, each
+    /// attachment as [2-byte name length][name][content].
     /// </para>
     /// </summary>
     public sealed class SharedMessage
@@ -83,6 +100,21 @@ namespace Mpc.Core
 
         public string Body { get; private set; }
         public IReadOnlyList<MailFile> Attachments { get; private set; }
+
+        /// <summary>
+        /// Attachment numbers (from 1) that were left out when combining because the MPC relays
+        /// removed them (X-MPC-Malware removed=). Empty for a message built for sending.
+        /// </summary>
+        public IReadOnlyList<int> RemovedAttachmentNumbers { get; private set; } = new int[0];
+
+        /// <summary>Size of the fixed name field in front of each attachment (format v2).</summary>
+        public const int NameFieldLength = 256;
+
+        /// <summary>Offset of the 2-byte name length in the name field; the name ends just before it.</summary>
+        public const int NameLengthOffset = NameFieldLength - 2;
+
+        /// <summary>Longest file name, in UTF-8 bytes, the name field holds.</summary>
+        public const int MaxNameBytes = NameFieldLength - 2;
 
         /// <summary>Name of the share file for the body.</summary>
         public const string BodyShareFileName = "smilies-body.bin";
@@ -113,11 +145,16 @@ namespace Mpc.Core
             var perServer = new List<MailFile>[shareCount];
             for (int i = 0; i < shareCount; i++) perServer[i] = new List<MailFile>();
 
-            AddShares(perServer, ShareKind.Body, 0, BodyShareFileName, new UTF8Encoding(false).GetBytes(Body), rng);
-            for (int a = 0; a < Attachments.Count; a++)
+            using (var dpf = new Dpf())
             {
-                int number = a + 1;
-                AddShares(perServer, ShareKind.Attachment, number, AttachmentShareFileName(number), EncodeAttachment(Attachments[a]), rng);
+                byte[] body = new UTF8Encoding(false).GetBytes(Body);
+                AddShares(perServer, ShareKind.Body, 0, BodyShareFileName, body, body, dpf, rng);
+                for (int a = 0; a < Attachments.Count; a++)
+                {
+                    int number = a + 1;
+                    AddShares(perServer, ShareKind.Attachment, number, AttachmentShareFileName(number),
+                        EncodeAttachment(Attachments[a]), Attachments[a].Content, dpf, rng);
+                }
             }
 
             return perServer;
@@ -130,7 +167,19 @@ namespace Mpc.Core
         /// </summary>
         public static SharedMessage Combine(IReadOnlyList<IReadOnlyList<MailFile>> filesPerShare)
         {
+            return Combine(filesPerShare, null);
+        }
+
+        /// <summary>
+        /// As <see cref="Combine(IReadOnlyList{IReadOnlyList{MailFile}})"/>, leaving out the
+        /// attachments the MPC relays removed (<paramref name="removed"/>, numbered from 1): any
+        /// share files of those attachments are ignored, in every share, and the numbers are
+        /// listed in <see cref="RemovedAttachmentNumbers"/>.
+        /// </summary>
+        public static SharedMessage Combine(IReadOnlyList<IReadOnlyList<MailFile>> filesPerShare, IEnumerable<int> removed)
+        {
             if (filesPerShare == null || filesPerShare.Count == 0) throw new ArgumentException("At least one share is required.", "filesPerShare");
+            var removedSet = new HashSet<int>((removed ?? Enumerable.Empty<int>()).Where(n => n > 0));
 
             // For each share: attachment number (0 = body) -> payload.
             var decoded = new List<Dictionary<int, SharePayload>>();
@@ -151,6 +200,7 @@ namespace Mpc.Core
                         throw new FormatException("Share " + (s + 1) + ", file " + file.FileName + ": " + ex.Message, ex);
                     }
 
+                    if (removedSet.Contains(payload.AttachmentNumber)) continue;
                     if (byNumber.ContainsKey(payload.AttachmentNumber))
                     {
                         throw new FormatException("Share " + (s + 1) + " holds two shares of " + Describe(payload.AttachmentNumber) + ".");
@@ -170,36 +220,121 @@ namespace Mpc.Core
                     throw new FormatException("Share " + (s + 1) + " has shares of different attachments than share 1.");
                 }
             }
-            if (!numbers.SequenceEqual(Enumerable.Range(0, numbers.Count)))
+            List<int> all = numbers.Concat(removedSet).OrderBy(n => n).ToList();
+            if (!all.SequenceEqual(Enumerable.Range(0, all.Count)))
             {
                 throw new FormatException("The attachments aren't numbered 1, 2, 3, ... without gaps.");
             }
 
-            string body;
-            try
+            byte version = decoded[0][0].Version;
+            if (decoded.Any(d => d.Values.Any(p => p.Version != version)))
             {
-                body = new UTF8Encoding(false, true).GetString(CombineOne(decoded, 0));
-            }
-            catch (ArgumentException ex) // DecoderFallbackException: not valid UTF-8
-            {
-                throw new FormatException("The rebuilt body is not valid text.", ex);
+                throw new FormatException("The share files mix format versions, so they don't belong together.");
             }
 
+            string body;
             var attachments = new List<MailFile>();
-            for (int number = 1; number < numbers.Count; number++)
+            using (var dpf = new Dpf())
             {
-                attachments.Add(DecodeAttachment(CombineOne(decoded, number), number));
+                // Rebuild and check everything first, so changed shares are reported as such
+                // rather than as text or a name that can't be read.
+                byte[] bodyBytes = CombineOne(decoded, 0);
+                var rebuiltAttachments = numbers.Where(n => n > 0).ToDictionary(n => n, n => CombineOne(decoded, n));
+                if (version == SharePayload.FormatVersion)
+                {
+                    CheckKeys(decoded, 0, bodyBytes, dpf);
+                    foreach (KeyValuePair<int, byte[]> a in rebuiltAttachments)
+                    {
+                        CheckKeys(decoded, a.Key, FileContent(a.Value, a.Key), dpf);
+                    }
+                }
+
+                try
+                {
+                    body = new UTF8Encoding(false, true).GetString(bodyBytes);
+                }
+                catch (ArgumentException ex) // DecoderFallbackException: not valid UTF-8
+                {
+                    throw new FormatException("The rebuilt body is not valid text.", ex);
+                }
+
+                foreach (KeyValuePair<int, byte[]> a in rebuiltAttachments.OrderBy(a => a.Key))
+                {
+                    attachments.Add(version == SharePayload.FormatVersion
+                        ? DecodeAttachment(a.Value, a.Key)
+                        : DecodeAttachmentV1(a.Value, a.Key));
+                }
             }
-            return new SharedMessage(body, attachments);
+            return new SharedMessage(body, attachments)
+            {
+                RemovedAttachmentNumbers = removedSet.OrderBy(n => n).ToList(),
+            };
         }
 
-        private static void AddShares(List<MailFile>[] perServer, ShareKind kind, int number, string fileName, byte[] data, RandomNumberGenerator rng)
+        /// <summary>
+        /// Shares <paramref name="data"/> and, with two or more shares, puts a DPF key pair for the
+        /// SHA-256 of <paramref name="hashed"/> (the body text or the file content) in shares 1 and 2.
+        /// </summary>
+        private static void AddShares(List<MailFile>[] perServer, ShareKind kind, int number, string fileName, byte[] data,
+            byte[] hashed, Dpf dpf, RandomNumberGenerator rng)
         {
-            ulong[][] shares = AdditiveSharing.Split(AdditiveSharing.Pack(data), perServer.Length, rng);
+            byte[][] shares = AdditiveSharing.SplitBytes(data, perServer.Length, rng);
+            DpfKey[] keys = perServer.Length >= 2 ? dpf.Generate(Sha256(hashed), 1, rng) : null;
             for (int i = 0; i < perServer.Length; i++)
             {
-                perServer[i].Add(new MailFile(fileName, new SharePayload(kind, number, data.Length, shares[i]).Encode()));
+                byte[] key = keys != null && i < 2 ? keys[i].Encode() : null;
+                perServer[i].Add(new MailFile(fileName, new SharePayload(kind, number, shares[i], key).Encode()));
             }
+        }
+
+        /// <summary>
+        /// With two or more shares: exactly one DPF key of each party, and together they give 1 at
+        /// the SHA-256 of <paramref name="content"/>. Throws <see cref="ShareCheckException"/> otherwise.
+        /// </summary>
+        private static void CheckKeys(List<Dictionary<int, SharePayload>> decoded, int number, byte[] content, Dpf dpf)
+        {
+            if (decoded.Count < 2) return; // one share is the data itself: nothing to check against
+
+            var keys = new List<DpfKey>();
+            foreach (Dictionary<int, SharePayload> share in decoded)
+            {
+                byte[] raw = share[number].DpfKey;
+                if (raw == null) continue;
+                try
+                {
+                    keys.Add(DpfKey.Decode(raw));
+                }
+                catch (FormatException ex)
+                {
+                    throw new ShareCheckException("The lookup key with " + Describe(number) + " can't be read: " + ex.Message, ex);
+                }
+            }
+
+            DpfKey k0 = keys.FirstOrDefault(k => k.Party == 0);
+            DpfKey k1 = keys.FirstOrDefault(k => k.Party == 1);
+            if (keys.Count != 2 || k0 == null || k1 == null)
+            {
+                throw new ShareCheckException("The shares of " + Describe(number) + " don't carry one lookup key of each kind (" + keys.Count + " key(s) found).");
+            }
+            if (dpf.EvaluatePair(k0, k1, Sha256(content)) != 1)
+            {
+                throw new ShareCheckException("The lookup keys don't match the rebuilt " + Describe(number) +
+                    ": its shares were changed or don't belong together, or the sender's keys are for other content.");
+            }
+        }
+
+        /// <summary>The file content of rebuilt attachment data: everything after the name field.</summary>
+        private static byte[] FileContent(byte[] data, int number)
+        {
+            if (data.Length < NameFieldLength) throw new FormatException("Rebuilt attachment " + number + " is too short.");
+            var content = new byte[data.Length - NameFieldLength];
+            Buffer.BlockCopy(data, NameFieldLength, content, 0, content.Length);
+            return content;
+        }
+
+        private static byte[] Sha256(byte[] data)
+        {
+            using (SHA256 sha = SHA256.Create()) return sha.ComputeHash(data);
         }
 
         private static byte[] CombineOne(List<Dictionary<int, SharePayload>> decoded, int number)
@@ -216,6 +351,10 @@ namespace Mpc.Core
 
             try
             {
+                if (first.Version == SharePayload.FormatVersion)
+                {
+                    return AdditiveSharing.ReconstructBytes(payloads.Select(p => p.Bytes).ToList());
+                }
                 return AdditiveSharing.Unpack(AdditiveSharing.Reconstruct(payloads.Select(p => p.Elements).ToList()), first.DataLength);
             }
             catch (FormatException ex)
@@ -224,20 +363,80 @@ namespace Mpc.Core
             }
         }
 
+        /// <summary>
+        /// The 256-byte name field: [zero padding][name, UTF-8][2-byte length, little-endian]. The
+        /// name is right-aligned so it always ends at byte 253: the MPC relays find the extension
+        /// at fixed positions (stage 3) without learning how long the name is. A name longer than
+        /// 254 bytes is shortened, keeping its extension.
+        /// </summary>
+        public static byte[] EncodeNameField(string fileName)
+        {
+            string name = ShortenName(fileName ?? string.Empty);
+            byte[] bytes = new UTF8Encoding(false).GetBytes(name);
+
+            var field = new byte[NameFieldLength];
+            Buffer.BlockCopy(bytes, 0, field, NameLengthOffset - bytes.Length, bytes.Length);
+            field[NameLengthOffset] = (byte)bytes.Length;
+            field[NameLengthOffset + 1] = (byte)(bytes.Length >> 8);
+            return field;
+        }
+
+        private static string ShortenName(string name)
+        {
+            var utf8 = new UTF8Encoding(false);
+            if (utf8.GetByteCount(name) <= MaxNameBytes) return name;
+
+            int dot = name.LastIndexOf('.');
+            string ext = dot > 0 && name.Length - dot <= 16 ? name.Substring(dot) : string.Empty;
+            string stem = name.Substring(0, name.Length - ext.Length);
+            while (stem.Length > 0 && utf8.GetByteCount(stem + ext) > MaxNameBytes)
+            {
+                int cut = stem.Length - 1;
+                if (cut > 0 && char.IsLowSurrogate(stem[cut]) && char.IsHighSurrogate(stem[cut - 1])) cut--;
+                stem = stem.Substring(0, cut);
+            }
+            string result = stem + ext;
+            while (utf8.GetByteCount(result) > MaxNameBytes) result = result.Substring(0, result.Length - 1);
+            return result;
+        }
+
         private static byte[] EncodeAttachment(MailFile file)
         {
-            byte[] name = new UTF8Encoding(false).GetBytes(file.FileName ?? string.Empty);
-            if (name.Length > ushort.MaxValue) throw new InvalidOperationException("Attachment file name is too long: " + file.FileName);
-
-            var data = new byte[2 + name.Length + file.Content.Length];
-            data[0] = (byte)name.Length;
-            data[1] = (byte)(name.Length >> 8);
-            Buffer.BlockCopy(name, 0, data, 2, name.Length);
-            Buffer.BlockCopy(file.Content, 0, data, 2 + name.Length, file.Content.Length);
+            byte[] nameField = EncodeNameField(file.FileName);
+            var data = new byte[NameFieldLength + file.Content.Length];
+            Buffer.BlockCopy(nameField, 0, data, 0, NameFieldLength);
+            Buffer.BlockCopy(file.Content, 0, data, NameFieldLength, file.Content.Length);
             return data;
         }
 
         private static MailFile DecodeAttachment(byte[] data, int number)
+        {
+            byte[] content = FileContent(data, number);
+            int nameLength = data[NameLengthOffset] | (data[NameLengthOffset + 1] << 8);
+            if (nameLength > MaxNameBytes) throw new FormatException("Rebuilt attachment " + number + " has an invalid name length.");
+            int nameStart = NameLengthOffset - nameLength;
+            for (int k = 0; k < NameLengthOffset; k++)
+            {
+                // Zero padding in front of the name, and no zero byte inside it (file names never
+                // contain one), so a wrong length shows up here.
+                if ((data[k] == 0) != (k < nameStart)) throw new FormatException("Rebuilt attachment " + number + " has an invalid name field.");
+            }
+
+            string name;
+            try
+            {
+                name = new UTF8Encoding(false, true).GetString(data, nameStart, nameLength);
+            }
+            catch (ArgumentException ex)
+            {
+                throw new FormatException("Rebuilt attachment " + number + " has an invalid name.", ex);
+            }
+
+            return new MailFile(name, content);
+        }
+
+        /// <summary>Format v1: [2-byte name length][name][content].</summary>
+        private static MailFile DecodeAttachmentV1(byte[] data, int number)
         {
             if (data.Length < 2) throw new FormatException("Rebuilt attachment " + number + " is too short.");
             int nameLength = data[0] | (data[1] << 8);
@@ -261,6 +460,22 @@ namespace Mpc.Core
         private static string Describe(int number)
         {
             return number == 0 ? "the body" : "attachment " + number.ToString(CultureInfo.InvariantCulture);
+        }
+    }
+
+    /// <summary>
+    /// The shares rebuilt into something, but the DPF keys show it isn't what the sender shared:
+    /// a share was changed, the shares belong to different messages, or the sender's keys are
+    /// for other content. The add-in treats this as a failed malware check.
+    /// </summary>
+    public sealed class ShareCheckException : FormatException
+    {
+        public ShareCheckException(string message) : base(message)
+        {
+        }
+
+        public ShareCheckException(string message, Exception inner) : base(message, inner)
+        {
         }
     }
 }
