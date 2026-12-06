@@ -386,7 +386,7 @@ These are deliberate. Most avoid failure cases in the current C code:
 
 ## Testing status
 
-- `tests/Mpc.Core.Tests`: 93 tests covering header formats, chunk sizes against the C formula,
+- `tests/Mpc.Core.Tests`: 94 tests covering header formats, chunk sizes against the C formula,
   UTF-8 boundaries, header parsing and rewriting, grouping (out of order, incomplete, duplicates),
   SRV lookups against an in-process DNS server over UDP and TCP (including NXDOMAIN, SERVFAIL and
   timeouts), and secret sharing: field arithmetic, packing, sharing and reconstruction for 1 to 5
@@ -403,7 +403,8 @@ These are deliberate. Most avoid failure cases in the current C code:
   shortened, v1 messages still rejoined, removed attachments left out),
   the DPF (β at the point and 0 one bit away or anywhere else, fresh keys each time, encoding and
   its validation) and the key check (an altered share, shares of two messages, a missing key, keys
-  for other content, two keys of one kind, an unreadable key, one to three servers) and the `X-MPC-Malware` verdict (shares adding up to pass,
+  for other content, two keys of one kind, an unreadable key, one to three servers), and that a rejoined
+  message (no share files) is never taken for a chunk and the `X-MPC-Malware` verdict (shares adding up to pass,
   block or warn, the exact headers two lab relays wrote, missing or foreign headers, forged
   headers, removed attachments, the banner).
 - The add-in code compiles against the .NET Framework 4.8 reference assemblies at C# 7.3.

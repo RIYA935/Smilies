@@ -272,7 +272,13 @@ namespace MpcOutlookAddIn
                 return null;
             }
 
-            return MpcCoalescer.TryReadChunk(new ChunkRef(mail.EntryID, mail.Subject), headers);
+            ReceivedChunk<ChunkRef> chunk = MpcCoalescer.TryReadChunk(new ChunkRef(mail.EntryID, mail.Subject), headers);
+
+            // A rejoined message keeps chunk 1's X-MPC headers (IMAP mailboxes don't let the add-in
+            // change them, and may drop its "rejoined" marker): it isn't a chunk unless it carries
+            // share files.
+            if (chunk != null && !MpcCoalescer.IsChunkByAttachments(chunk.Scheme, OutlookMpc.AttachmentNames(mail))) return null;
+            return chunk;
         }
 
         /// <param name="verdict">The malware-check verdict: its removed attachments are left out. Null for messages without additive shares.</param>
@@ -376,14 +382,21 @@ namespace MpcOutlookAddIn
             {
                 try
                 {
-                    WithChunk(part.Item.EntryId, storeId, delete ? "mark and delete a piece" : "mark a piece", m =>
+                    WithChunk(part.Item.EntryId, storeId, delete ? "delete a piece" : "mark a piece", m =>
                     {
-                        // Mark every piece so a later pass never rebuilds this message again,
-                        // even when the pieces are kept (DeleteChunksAfterRejoin=false).
-                        OutlookMpc.MarkRejoined(m);
-                        m.Save();
-
-                        if (delete) m.Delete(); // moves to Deleted Items
+                        if (delete)
+                        {
+                            // Just delete (moves to Deleted Items). Saving a marker first fails on
+                            // IMAP when the message changed meanwhile, and then it was never deleted.
+                            m.Delete();
+                        }
+                        else
+                        {
+                            // Kept pieces (DeleteChunksAfterRejoin=false) are marked so a later pass
+                            // doesn't rebuild the message again.
+                            OutlookMpc.MarkRejoined(m);
+                            m.Save();
+                        }
                         return true;
                     });
                 }

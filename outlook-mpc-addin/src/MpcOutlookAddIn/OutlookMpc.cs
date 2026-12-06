@@ -237,6 +237,34 @@ namespace MpcOutlookAddIn
             }
         }
 
+        /// <summary>The file names of a message's attachments, without reading their contents.</summary>
+        public static List<string> AttachmentNames(Outlook.MailItem mail)
+        {
+            var names = new List<string>();
+            Outlook.Attachments attachments = mail.Attachments;
+            try
+            {
+                int count = attachments.Count;
+                for (int i = 1; i <= count; i++)
+                {
+                    Outlook.Attachment attachment = attachments[i];
+                    try
+                    {
+                        names.Add(AttachmentName(attachment, i));
+                    }
+                    finally
+                    {
+                        Release(attachment);
+                    }
+                }
+            }
+            finally
+            {
+                Release(attachments);
+            }
+            return names;
+        }
+
         public static int AttachmentCount(Outlook.MailItem mail)
         {
             Outlook.Attachments attachments = mail.Attachments;

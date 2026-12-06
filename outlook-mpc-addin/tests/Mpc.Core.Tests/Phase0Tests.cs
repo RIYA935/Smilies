@@ -467,6 +467,18 @@ namespace Mpc.Core.Tests
         }
 
         [Test]
+        public static void RejoinedMessageIsNotAChunk()
+        {
+            // A share chunk carries smilies-body.bin; the rejoined copy of chunk 1 has the same
+            // X-MPC headers but the real attachments.
+            Assert.True(MpcCoalescer.IsChunkByAttachments("additive-b256", new[] { "smilies-body.bin", "smilies-att-1.bin" }), "share chunk");
+            Assert.True(MpcCoalescer.IsChunkByAttachments("Additive-P61", new[] { "SMILIES-BODY.BIN" }), "v1 share chunk, any case");
+            Assert.False(MpcCoalescer.IsChunkByAttachments("additive-b256", new[] { "poster-day.pptx" }), "rejoined message");
+            Assert.False(MpcCoalescer.IsChunkByAttachments("additive-b256", new string[0]), "rejoined message without attachments");
+            Assert.True(MpcCoalescer.IsChunkByAttachments(null, new string[0]), "mailutils chunks aren't judged by attachments");
+        }
+
+        [Test]
         public static void UseMalwareChecksSetting()
         {
             Assert.True(new MpcSettings().UseMalwareChecks, "on by default");

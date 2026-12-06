@@ -105,11 +105,7 @@ namespace Mpc.Core
         /// <summary>True when the chunks are additive shares (see <see cref="SharedMessage"/>).</summary>
         public bool IsAdditiveShares
         {
-            get
-            {
-                return string.Equals(Scheme, MpcConstants.SchemeAdditiveB256, StringComparison.OrdinalIgnoreCase) ||
-                       string.Equals(Scheme, MpcConstants.SchemeAdditiveP61, StringComparison.OrdinalIgnoreCase);
-            }
+            get { return MpcCoalescer.IsAdditiveScheme(Scheme); }
         }
 
         public IEnumerable<int> MissingChunkNumbers
@@ -127,6 +123,28 @@ namespace Mpc.Core
     /// </summary>
     public static class MpcCoalescer
     {
+        /// <summary>True for the X-MPC-Scheme values of additive shares ("additive-b256", "additive-p61").</summary>
+        public static bool IsAdditiveScheme(string scheme)
+        {
+            return string.Equals(scheme, MpcConstants.SchemeAdditiveB256, StringComparison.OrdinalIgnoreCase) ||
+                   string.Equals(scheme, MpcConstants.SchemeAdditiveP61, StringComparison.OrdinalIgnoreCase);
+        }
+
+        /// <summary>
+        /// Whether a message with MPC chunk headers really is a chunk, judging by its attachments:
+        /// a share chunk always carries smilies-body.bin. A rejoined message is a copy of chunk 1,
+        /// so it has the same X-MPC headers (Outlook won't let the add-in change them in IMAP
+        /// mailboxes, nor always keep its "rejoined" marker), but it has the real attachments
+        /// instead of share files, so it is not taken for a chunk again. Chunks of other schemes
+        /// (mailutils) aren't judged this way.
+        /// </summary>
+        public static bool IsChunkByAttachments(string scheme, IEnumerable<string> attachmentNames)
+        {
+            if (!IsAdditiveScheme(scheme)) return true;
+            return (attachmentNames ?? Enumerable.Empty<string>())
+                .Any(n => string.Equals(n, SharedMessage.BodyShareFileName, StringComparison.OrdinalIgnoreCase));
+        }
+
         /// <summary>
         /// Reads the X-MPC-* headers from a raw header block. Returns null when the message is
         /// not an MPC chunk: no X-MPC-ID, a rejoined message ("[000/000]"), an unreadable
