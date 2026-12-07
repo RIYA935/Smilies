@@ -297,7 +297,10 @@ the list" (stage 5). A key is 4,381 bytes.
 rebuilt; they must give 1. Adding byte shares mod 256 always gives *some* bytes, so this is how it
 notices a share a relay changed, shares of different messages, or keys the sender made for other
 content (to hide a file from the stage 5 lookup). Such a message isn't rebuilt: its chunks get the
-category "MPC: failed malware checks" and go to Junk Email, like a failed malware check. The name
+category "MPC: failed malware checks" and go to Junk Email, like a failed malware check. The same
+happens for any other reason the shares can't be rebuilt (a share file that can't be read, shares
+that don't match each other, a name field that doesn't read): the outcome depends only on the
+shares, so the add-in reports it once instead of failing again on every rejoin pass. The name
 field isn't covered by the keys (the attachment's hash is of the file alone, so it matches
 malware lists).
 
@@ -386,7 +389,7 @@ These are deliberate. Most avoid failure cases in the current C code:
 
 ## Testing status
 
-- `tests/Mpc.Core.Tests`: 94 tests covering header formats, chunk sizes against the C formula,
+- `tests/Mpc.Core.Tests`: 95 tests covering header formats, chunk sizes against the C formula,
   UTF-8 boundaries, header parsing and rewriting, grouping (out of order, incomplete, duplicates),
   SRV lookups against an in-process DNS server over UDP and TCP (including NXDOMAIN, SERVFAIL and
   timeouts), and secret sharing: field arithmetic, packing, sharing and reconstruction for 1 to 5

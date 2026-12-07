@@ -176,7 +176,29 @@ namespace Mpc.Core
         /// share files of those attachments are ignored, in every share, and the numbers are
         /// listed in <see cref="RemovedAttachmentNumbers"/>.
         /// </summary>
+        /// <remarks>
+        /// Every way the shares can fail to rebuild (a share file that can't be read, shares that
+        /// don't match each other, keys that don't match the content, a name field that doesn't
+        /// read) throws <see cref="ShareCheckException"/>: the result depends only on the shares,
+        /// so trying again can't help, and the add-in treats it as damage or tampering.
+        /// </remarks>
         public static SharedMessage Combine(IReadOnlyList<IReadOnlyList<MailFile>> filesPerShare, IEnumerable<int> removed)
+        {
+            try
+            {
+                return CombineShares(filesPerShare, removed);
+            }
+            catch (ShareCheckException)
+            {
+                throw;
+            }
+            catch (FormatException ex)
+            {
+                throw new ShareCheckException(ex.Message, ex);
+            }
+        }
+
+        private static SharedMessage CombineShares(IReadOnlyList<IReadOnlyList<MailFile>> filesPerShare, IEnumerable<int> removed)
         {
             if (filesPerShare == null || filesPerShare.Count == 0) throw new ArgumentException("At least one share is required.", "filesPerShare");
             var removedSet = new HashSet<int>((removed ?? Enumerable.Empty<int>()).Where(n => n > 0));
@@ -464,9 +486,11 @@ namespace Mpc.Core
     }
 
     /// <summary>
-    /// The shares rebuilt into something, but the DPF keys show it isn't what the sender shared:
-    /// a share was changed, the shares belong to different messages, or the sender's keys are
-    /// for other content. The add-in treats this as a failed malware check.
+    /// The shares can't be rebuilt into what the sender shared: a share file is damaged or can't
+    /// be read, the shares don't match each other or belong to different messages, the DPF keys
+    /// don't match the rebuilt content (a share was changed, or the sender's keys are for other
+    /// content), or a name field doesn't read. The add-in treats it as a failed malware check:
+    /// the chunks go to Junk Email once, instead of failing again on every rejoin pass.
     /// </summary>
     public sealed class ShareCheckException : FormatException
     {

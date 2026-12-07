@@ -235,9 +235,9 @@ namespace MpcOutlookAddIn
                 }
                 catch (ShareCheckException ex)
                 {
-                    // The DPF keys show the rebuilt content isn't what the sender shared: a share
-                    // was changed, or the keys are for other content. Treated like a failed
-                    // malware check, so it is reported once and not retried on every pass.
+                    // The shares can't be rebuilt into what the sender shared: a damaged or changed
+                    // share, shares that don't belong together, or keys for other content. Treated
+                    // like a failed malware check, so it is reported once and not retried on every pass.
                     report.FailedMalwareChecks++;
                     report.MalwareDetails.Add("\"" + group.Chunks[0].Item.Subject + "\": " + ex.Message);
                     AddInLog.Write("Rejoining X-MPC-ID " + group.MpcId + " failed the share check", ex);

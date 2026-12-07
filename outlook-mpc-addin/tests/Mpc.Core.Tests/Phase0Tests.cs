@@ -88,16 +88,37 @@ namespace Mpc.Core.Tests
         }
 
         [Test]
+        public static void DamagedShareFilesAreAShareCheckFailure()
+        {
+            var shares = Split(new SharedMessage("hello there", new[] { new MailFile("a.pdf", new byte[] { 1, 2, 3 }) }), 14);
+            Func<int, byte, IReadOnlyList<IReadOnlyList<MailFile>>> damage = (offset, mask) =>
+            {
+                byte[] f = (byte[])shares[1][0].Content.Clone();
+                f[offset] ^= mask;
+                return new[] { shares[0], (IReadOnlyList<MailFile>)new[] { new MailFile(shares[1][0].FileName, f), shares[1][1] } };
+            };
+
+            // What T9 first hit in the lab: a change in the 18-byte header of a share file.
+            Assert.Throws<ShareCheckException>(() => SharedMessage.Combine(damage(8, 0x01)), "attachment number in the header");
+            Assert.Throws<ShareCheckException>(() => SharedMessage.Combine(damage(0, 0x20)), "SMLS marker");
+            Assert.Throws<ShareCheckException>(() => SharedMessage.Combine(damage(10, 0x01)), "length in the header");
+            // And in the share data itself: the DPF keys.
+            Assert.Throws<ShareCheckException>(() => SharedMessage.Combine(damage(18 + 3, 0x01)), "share data");
+            // A share missing its body file.
+            var noBody = new[] { shares[0], (IReadOnlyList<MailFile>)new[] { shares[1][1] } };
+            Assert.Throws<ShareCheckException>(() => SharedMessage.Combine(noBody), "body share missing");
+        }
+
+        [Test]
         public static void RejectsABrokenNameField()
         {
             var shares = Split(new SharedMessage("x", new[] { new MailFile("a.pdf", new byte[] { 1, 2, 3 }) }), 13);
-            // A relay changes the length bytes: the name field no longer reads, but the file's keys
-            // still match, so it's an unreadable name (FormatException), not a changed file.
+            // A relay changes the length bytes: the name field no longer reads.
             byte[] f = (byte[])shares[1][1].Content.Clone();
             f[18 + 254] ^= 0x80;
             var broken = new[] { shares[0], (IReadOnlyList<MailFile>)new[] { shares[1][0], new MailFile(shares[1][1].FileName, f) } };
-            var ex = Assert.Throws<FormatException>(() => SharedMessage.Combine(broken), "bad name length");
-            Assert.False(ex is ShareCheckException, "the file content itself is fine");
+            var ex = Assert.Throws<ShareCheckException>(() => SharedMessage.Combine(broken), "bad name length");
+            Assert.True(ex.Message.Contains("name field"), "says what failed");
         }
 
         [Test]
