@@ -14,10 +14,11 @@ namespace MpcOutlookAddIn
     /// records, the plain-text body and every attachment are split into additive secret shares
     /// over Z_256 (one share byte per byte, format v2), one share per server. Each email-share carries a share of the
     /// body and of every attachment as .bin files, with a placeholder body. The message is
-    /// saved first, and every share is sent as a copy of the saved message (the message open
-    /// in the editor isn't changed, because Outlook would overwrite those changes with the
-    /// editor's contents when sending). Every share carries X-MPC-Via, X-MPC-ID, X-MPC-Chunk,
-    /// X-MPC-Result and X-MPC-Scheme. The original is then closed and its draft moved to
+    /// saved first, and every share is sent as a new message with the original's account,
+    /// recipients, subject and flags (the message open in the editor isn't changed, because
+    /// Outlook would overwrite those changes with the editor's contents when sending; and not a
+    /// copy of it, because a copy keeps attachments Outlook blocks, out of the add-in's reach).
+    /// Every share carries X-MPC-Via, X-MPC-ID, X-MPC-Chunk, X-MPC-Result and X-MPC-Scheme. The original is then closed and its draft moved to
     /// Deleted Items.
     /// </para>
     /// </summary>
@@ -175,10 +176,9 @@ namespace MpcOutlookAddIn
                            " share(s) with " + attachments.Count + " attachment(s), X-MPC-ID " + mpcId +
                            ", via " + string.Join(", ", shares.Select(c => c.Via)));
 
-            // 1. Build every share as a copy of the saved message. The copy keeps recipients,
-            //    subject and account; and unlike the message open in the editor, changes to it
-            //    are not overwritten when it is sent. Nothing has been sent yet, so on failure
-            //    the copies are discarded and the original is left untouched.
+            // 1. Build every share as a new message with the original's recipients, subject and
+            //    account. Nothing has been sent yet, so on failure the new messages are discarded
+            //    and the original is left untouched.
             var created = new List<Outlook.MailItem>();
             try
             {
@@ -282,9 +282,11 @@ namespace MpcOutlookAddIn
 
         private Outlook.MailItem CreateShareMessage(Outlook.MailItem original, OutgoingShare share)
         {
-            // A copy of the saved original keeps its recipients (To, Cc, Bcc), subject,
-            // importance and sensitivity exactly. It lands in Drafts until it is sent.
-            var item = (Outlook.MailItem)original.Copy();
+            // A new, empty message, not a copy of the original: Outlook hides attachments it
+            // blocks (.exe, .js, .bat, ...) from add-ins on a copy, so they could neither be read
+            // nor removed and went out in the clear next to the share files. A new item has
+            // nothing that isn't put there below. It lands in Drafts until it is sent.
+            var item = (Outlook.MailItem)_application.CreateItem(Outlook.OlItemType.olMailItem);
             try
             {
                 Outlook.Account account = original.SendUsingAccount;
@@ -294,10 +296,19 @@ namespace MpcOutlookAddIn
                     OutlookMpc.Release(account);
                 }
 
-                // Replaces the copied attachments with this server's share files, and the body
-                // with the placeholder.
+                item.Subject = original.Subject;
+                item.Importance = original.Importance;
+                item.Sensitivity = original.Sensitivity;
+                item.ReadReceiptRequested = original.ReadReceiptRequested;
+                item.OriginatorDeliveryReportRequested = original.OriginatorDeliveryReportRequested;
+                OutlookMpc.CopyRecipients(original, item);
+                OutlookMpc.CopyThreading(original, item);
+
                 ApplyShare(item, share);
                 item.Save();
+
+                // Last line of defence: the message must hold exactly this share's files.
+                CheckOnlyShareFiles(item, share);
                 return item;
             }
             catch (Exception)
@@ -308,36 +319,12 @@ namespace MpcOutlookAddIn
         }
 
         /// <summary>
-        /// Makes <paramref name="mail"/> an email-share: its attachments are replaced by this
-        /// server's share files, its body by a placeholder, and the X-MPC-* headers are set.
+        /// Makes <paramref name="mail"/> (a new, empty message) an email-share: this server's
+        /// share files, a placeholder body, and the X-MPC-* headers.
         /// </summary>
         private static void ApplyShare(Outlook.MailItem mail, OutgoingShare share)
         {
-            // Add the share files first. If that fails, remove what was added so the message
-            // (and its original attachments) are as the user left them.
-            int originalCount = OutlookMpc.AttachmentCount(mail);
-            try
-            {
-                OutlookMpc.AddAttachments(mail, share.Files);
-            }
-            catch (Exception)
-            {
-                try
-                {
-                    OutlookMpc.RemoveAttachmentsFrom(mail, originalCount + 1);
-                }
-                catch (Exception ex)
-                {
-                    AddInLog.Write("Could not remove share files after a failure", ex);
-                }
-                throw;
-            }
-
-            // The originals are now in the shares; none of their content may go out in the clear.
-            for (int i = originalCount; i >= 1; i--)
-            {
-                RemoveAttachment(mail, i);
-            }
+            OutlookMpc.AddAttachments(mail, share.Files);
 
             // The body is shared as plain text, and the visible body is only a placeholder.
             mail.BodyFormat = Outlook.OlBodyFormat.olFormatPlain;
@@ -349,16 +336,22 @@ namespace MpcOutlookAddIn
             }
         }
 
-        private static void RemoveAttachment(Outlook.MailItem mail, int index)
+        /// <summary>
+        /// Throws unless the share message holds exactly the share files, by name, and nothing
+        /// else: no file of the original may go out in the clear.
+        /// </summary>
+        private static void CheckOnlyShareFiles(Outlook.MailItem item, OutgoingShare share)
         {
-            Outlook.Attachments attachments = mail.Attachments;
-            try
+            List<string> names = OutlookMpc.AttachmentNames(item);
+            List<string> expected = share.Files.Select(f => f.FileName).ToList();
+            bool same = names.Count == expected.Count &&
+                        names.OrderBy(n => n, StringComparer.OrdinalIgnoreCase)
+                             .SequenceEqual(expected.OrderBy(n => n, StringComparer.OrdinalIgnoreCase), StringComparer.OrdinalIgnoreCase);
+            if (!same)
             {
-                attachments.Remove(index);
-            }
-            finally
-            {
-                OutlookMpc.Release(attachments);
+                throw new InvalidOperationException(
+                    "A share message would carry files other than its share files (" + string.Join(", ", names) +
+                    "), so nothing was sent.");
             }
         }
 

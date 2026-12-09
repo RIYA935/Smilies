@@ -404,6 +404,22 @@ namespace Mpc.Core.Tests
         }
 
         [Test]
+        public static void FilesSentOutsideTheSharesWarn()
+        {
+            // A relay took files out of its chunk that weren't share files (sent in the clear).
+            ulong r = 77UL, w = 5UL;
+            MalwareVerdict v = Evaluate(
+                Chunk(1, RelayA, Shares(RelayA, r, w, "outside=2; ")),
+                Chunk(2, RelayB, Shares(RelayB, P - r, P - w)));
+            Assert.Equal(MalwareAction.Warn, v.Action, "a pass verdict becomes a warning");
+            Assert.True(v.Notes.Any(n => n.Contains("2 file(s) sent outside the shares") && n.Contains(RelayA)), "named in the notes");
+
+            MalwareHeader h;
+            string problem;
+            Assert.False(MalwareHeader.TryParse(Shares(RelayA, r, w, "outside=x; "), out h, out problem), "a bad count is refused");
+        }
+
+        [Test]
         public static void SharesOfOneBlockOrWarn()
         {
             ulong r = 42UL;

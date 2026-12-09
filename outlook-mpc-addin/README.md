@@ -165,12 +165,16 @@ What happens when a message is sent via MPC:
    attachment.
 2. The body and each attachment are split into N additive shares, one per MPC server (see
    [Secret sharing](#secret-sharing)).
-3. Each share is sent as a **copy** of your saved message, with the same recipients, subject and
-   sending account. (The message open in the editor isn't changed itself, because Outlook would
-   overwrite those changes with the editor's contents when sending.)
+3. Each share is sent as a **new message** with the same recipients (To, Cc, Bcc), subject,
+   importance, sensitivity, receipt requests, reply threading and sending account. It is not a
+   copy of your message: on a copy, Outlook hides the attachments it blocks (`.exe`, `.js`,
+   `.bat`, ...) from add-ins, so they couldn't be removed and went out in the clear next to the
+   share files. (The message open in the editor isn't changed itself either, because Outlook
+   would overwrite those changes with the editor's contents when sending.)
 4. Every email-share carries **its share of the body and of every attachment** as `.bin` files, and
-   a short placeholder body that says what the message is. The original attachments are removed;
-   none of the text or attachments goes out in the clear. The **subject is not shared** and is
+   a short placeholder body that says what the message is, and nothing else: before sending, the
+   add-in checks that each share message holds exactly its share files, and sends nothing
+   otherwise. None of the text or attachments goes out in the clear. The **subject is not shared** and is
    sent as it is on every share.
 5. Your original message isn't sent. Its window closes and its draft moves to **Deleted Items**.
    **Sent Items** shows the shares.
@@ -214,12 +218,12 @@ address, is **not** deleted with the rest: it is moved to Junk Email with the ca
 pass are removed with the other chunks, as before. Turn this off with `RequireSenderChecks=false`, for mail servers
 that don't add these results (and remove the category from chunks that already failed).
 
-**Malware checks (phase 0).** After the sender checks, the add-in reads the verdict the recipient's
+**Malware checks.** After the sender checks, the add-in reads the verdict the recipient's
 MPC relays added to each chunk (see the lab's
-[Malware checks](../lab/aws-opentofu/README.md#malware-checks-phase-0)):
+[Malware checks](../lab/aws-opentofu/README.md#malware-checks-stages-24)):
 
 ```
-X-MPC-Malware: relay.provider-a.test; v=1; id=<X-MPC-ID>; checks=none; removed=; result=<block share>,<warn share>
+X-MPC-Malware: relay.provider-a.test; v=1; id=<X-MPC-ID>; checks=2,3,4; policy=1; removed=2; result=<block share>,<warn share>
 ```
 
 Only the header named after the relay in the chunk's `X-MPC-Via` counts. The add-in adds the two
@@ -232,9 +236,13 @@ relays' shares mod 2^61 - 1 to get two bits, block and warn, which neither relay
 | warn | rejoins, with a banner at the top of the text and the category **"MPC: malware check warning"** |
 | unchecked (`result=unchecked`, or no header from the relay) | rejoins with a "not checked for malware" banner and the same category |
 | `removed=2` | rejoins without attachment 2 and says so in the banner; if only one relay removed it, it's left out too (one share can't rebuild it), with a warning |
+| `outside=1` | a relay took a file out of its chunk that wasn't a share file (the sender's mail program put it there in the clear): rejoins with a warning that says so |
 
-In phase 0 the relays' MPC job is a stub (`checks=none`), so messages pass unless the lab is set
-to return another verdict for testing. Turn this off with `UseMalwareChecks=false`, for relays
+A chunk that still holds a file other than share files (it didn't come through the relays) isn't
+rejoined: it's treated like a failed malware check, its chunks go to Junk Email.
+
+With the lab's `engine = stub` the relays run no checks (`checks=none`) and return a fixed
+verdict for testing. Turn this off with `UseMalwareChecks=false`, for relays
 that don't add `X-MPC-Malware` yet (otherwise every message gets the "not checked" banner): the
 add-in then doesn't block, warn or add the category. Attachments listed in `removed=` are still
 left out and named in the banner, because the relays have taken their shares out of the chunks
@@ -389,7 +397,7 @@ These are deliberate. Most avoid failure cases in the current C code:
 
 ## Testing status
 
-- `tests/Mpc.Core.Tests`: 96 tests covering header formats, chunk sizes against the C formula,
+- `tests/Mpc.Core.Tests`: 97 tests covering header formats, chunk sizes against the C formula,
   UTF-8 boundaries, header parsing and rewriting, grouping (out of order, incomplete, duplicates),
   SRV lookups against an in-process DNS server over UDP and TCP (including NXDOMAIN, SERVFAIL and
   timeouts), and secret sharing: field arithmetic, packing, sharing and reconstruction for 1 to 5

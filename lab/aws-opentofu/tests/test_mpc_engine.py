@@ -140,6 +140,28 @@ class Protocol(MpcRelays):
         self.assertEqual(sorted(c[0] for c in fake.calls), [0, 1])
         self.assertEqual(fake.calls[0][2], ["127.0.0.1:14701", "127.0.0.1:14702"], "A is party 0")
 
+    def test_files_outside_the_shares_are_taken_out(self):
+        # A sender that put notepad.exe in the clear next to the share files (Outlook's hidden
+        # blocked attachments did that): both relays take it out and say so in outside=.
+        atts = [CORPUS["pdf"]]
+        checks_mpc.run_party = FakeParty(atts)
+        a, b = chunks(atts)
+        extra = b"--B\nContent-Type: application/octet-stream; name=\"notepad.exe\"\n" \
+                b"Content-Disposition: attachment; filename=\"notepad.exe\"\n" \
+                b"Content-Transfer-Encoding: base64\n\nTVqQAAMAAAAEAAAA\n"
+        a, b = (c.replace(b"--B--", extra + b"--B--") for c in (a, b))
+        self.start("A")
+        self.start("B")
+        self.enqueue("A", with_id(a))
+        self.enqueue("B", with_id(b))
+        for role in ("A", "B"):
+            (_, out), = self.outputs(role, 1, timeout=60)
+            self.assertNotIn(b"notepad.exe", out)
+            self.assertIn(b"smilies-att-1.bin", out)
+            self.assertIn(b"smilies-body.bin", out)
+            self.assertEqual(self.malware(out)[1]["outside"], "1")
+            self.assertEqual(self.malware(out)[1]["removed"], "")
+
     def test_a_failed_job_goes_on_unchecked_at_both(self):
         atts = [CORPUS["pdf"]]
         checks_mpc.run_party = FakeParty(atts, fail_party=0)

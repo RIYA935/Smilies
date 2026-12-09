@@ -163,6 +163,79 @@ namespace MpcOutlookAddIn
             return recipient.Address;
         }
 
+        /// <summary>PR_IN_REPLY_TO_ID and PR_INTERNET_REFERENCES: keep replies threaded.</summary>
+        private static readonly string[] ThreadingProperties =
+        {
+            "http://schemas.microsoft.com/mapi/proptag/0x1042001F",
+            "http://schemas.microsoft.com/mapi/proptag/0x1039001F",
+        };
+
+        /// <summary>
+        /// Adds the recipients of <paramref name="from"/> (To, Cc, Bcc, by SMTP address) to
+        /// <paramref name="to"/>, a new message, and resolves them. Throws if one can't be resolved.
+        /// </summary>
+        public static void CopyRecipients(Outlook.MailItem from, Outlook.MailItem to)
+        {
+            Outlook.Recipients source = from.Recipients;
+            Outlook.Recipients target = to.Recipients;
+            try
+            {
+                foreach (Outlook.Recipient r in source)
+                {
+                    try
+                    {
+                        string address = GetSmtpAddress(r);
+                        if (string.IsNullOrEmpty(address)) address = r.Name;
+                        Outlook.Recipient added = target.Add(address);
+                        try
+                        {
+                            added.Type = r.Type;
+                        }
+                        finally
+                        {
+                            Release(added);
+                        }
+                    }
+                    finally
+                    {
+                        Release(r);
+                    }
+                }
+                if (!target.ResolveAll())
+                {
+                    throw new InvalidOperationException("Outlook could not resolve every recipient of the share message.");
+                }
+            }
+            finally
+            {
+                Release(source);
+                Release(target);
+            }
+        }
+
+        /// <summary>Copies In-Reply-To and References, when set, so a reply stays in its thread.</summary>
+        public static void CopyThreading(Outlook.MailItem from, Outlook.MailItem to)
+        {
+            foreach (string property in ThreadingProperties)
+            {
+                string value = GetStringProperty(from, property);
+                if (string.IsNullOrEmpty(value)) continue;
+                Outlook.PropertyAccessor accessor = to.PropertyAccessor;
+                try
+                {
+                    accessor.SetProperty(property, value);
+                }
+                catch (Exception ex)
+                {
+                    AddInLog.Write("Could not copy " + property + " to a share message: " + ex.Message);
+                }
+                finally
+                {
+                    Release(accessor);
+                }
+            }
+        }
+
         /// <summary>
         /// Reads attachments into memory, in order. <paramref name="include"/> filters by file
         /// name (null reads them all). Each file is saved to a private temp folder, read and

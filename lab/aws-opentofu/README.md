@@ -266,7 +266,9 @@ X-MPC-Malware: relay.provider-a.test; v=1; id=<X-MPC-ID>; checks=2,3,4; policy=1
 
 `result` is this relay's share of two bits, block and warn: the two relays' shares add up (mod
 2^61 - 1) to the verdict, which only the add-in learns. `removed` lists the attachments both
-relays took out. `result=unchecked` means the job didn't run: the other relay's chunk didn't arrive
+relays took out. Each relay also takes out of its chunk anything that isn't a share file or the
+placeholder text (a file a broken or hostile sender put there in the clear, which would bypass
+the shares and the checks), and says so with `outside=<count>`; the add-in then warns. `result=unchecked` means the job didn't run: the other relay's chunk didn't arrive
 in time, the job failed or took too long, the relays disagreed, or the message wasn't split in two.
 
 **How long it takes.** Each attachment costs the same, whatever its size: about 0.7 seconds and

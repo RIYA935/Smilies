@@ -196,7 +196,7 @@ namespace MpcOutlookAddIn
                     }
                 }
 
-                // Malware checks (phase 0: the relays' MPC job is still a stub): the verdict the MPC
+                // Malware checks (stages 2-4 at the relays, in MPC): the verdict the MPC
                 // relays added to each chunk (X-MPC-Malware). Block: not rejoined, chunks to Junk
                 // Email. Warn or unchecked: rejoined with a banner and a category. Attachments the
                 // relays removed are left out and named in the banner. With UseMalwareChecks off,
@@ -299,6 +299,20 @@ namespace MpcOutlookAddIn
             SharedMessage rebuilt = null;
             if (group.IsAdditiveShares)
             {
+                // A chunk carries share files and nothing else. Any other file came in the clear,
+                // past the shares and the malware checks (the MPC relays remove such files, so a
+                // chunk with one didn't come through them): don't rejoin it.
+                foreach (ReceivedChunk<ChunkRef> part in parts)
+                {
+                    List<string> outside = WithChunk(part.Item.EntryId, storeId, "list attachments",
+                        m => OutlookMpc.AttachmentNames(m)).Where(n => !SharedMessage.IsShareFileName(n)).ToList();
+                    if (outside.Count > 0)
+                    {
+                        throw new ShareCheckException("Chunk " + part.Chunk.Index + " carries files outside the shares (" +
+                                                      string.Join(", ", outside) + "), which would bypass them and the malware checks.");
+                    }
+                }
+
                 var filesPerShare = parts
                     .Select(p => WithChunk(p.Item.EntryId, storeId, "read share files",
                         m => (IReadOnlyList<MailFile>)OutlookMpc.ReadAttachments(m, SharedMessage.IsShareFileName)))
@@ -322,6 +336,10 @@ namespace MpcOutlookAddIn
                 {
                     // The copy carries piece 1's share files; replace them with the real files.
                     OutlookMpc.RemoveAttachmentsFrom(merged, 1);
+                    if (OutlookMpc.AttachmentCount(merged) != 0)
+                    {
+                        throw new InvalidOperationException("Could not remove the share files from the rejoined message.");
+                    }
                     merged.Body = (banner ?? string.Empty) + rebuilt.Body;
                     OutlookMpc.AddAttachments(merged, rebuilt.Attachments);
                     if (banner != null && addCategory)

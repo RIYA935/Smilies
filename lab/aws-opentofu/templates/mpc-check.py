@@ -26,7 +26,9 @@ The header (one per chunk, named after this relay like Authentication-Results):
 
 result holds this relay's shares mod p = 2^61 - 1 of two bits, block and warn; the Outlook
 add-in adds the shares of all chunks, so neither relay learns the verdict. removed lists the
-attachments both relays took out (the only thing the job opens).
+attachments both relays took out (the only thing the job opens). outside=N (only when N > 0)
+counts parts the relay took out because they weren't share files: files the sender's mail
+program put in the chunk in the clear, which would bypass the shares and the checks.
 
 Two engines (engine in the configuration):
   mpc   stages 2-4 (file type, extension, inside ZIP and Office files), run by both relays in
@@ -230,10 +232,51 @@ def remove_attachments(data, numbers):
     return out.getvalue(), sorted(found)
 
 
-def header_value(config, mpc_id, result, removed, checks, policy=None):
-    return "%s; v=1; id=%s; checks=%s;%s removed=%s; result=%s" % (
+SHARE_FILE = re.compile(r"^smilies-(body|att-\d+)\.bin$", re.I)
+
+
+def strip_outside(data):
+    """Takes out of a chunk every part that isn't a share file or the placeholder text: files
+    sent in the clear next to the shares (a broken or hostile sender), which would bypass the
+    shares and the malware checks. Returns (new data, how many parts were taken out)."""
+    msg = email.message_from_bytes(data, policy=email.policy.compat32)
+    if not msg.is_multipart():
+        return data, 0
+    taken = [0]
+
+    def keep(part):
+        if part.is_multipart():
+            return True
+        name = part.get_filename()
+        if name:
+            return bool(SHARE_FILE.match(name))
+        disposition = (part.get("Content-Disposition") or "").split(";")[0].strip().lower()
+        return part.get_content_maintype() == "text" and disposition != "attachment"
+
+    def prune(part):
+        payload = part.get_payload()
+        kept = []
+        for sub in payload:
+            if not keep(sub):
+                taken[0] += 1
+                continue
+            if sub.is_multipart():
+                prune(sub)
+            kept.append(sub)
+        part.set_payload(kept)
+
+    prune(msg)
+    if not taken[0]:
+        return data, 0
+    out = io.BytesIO()
+    email.generator.BytesGenerator(out, mangle_from_=False, policy=email.policy.compat32.clone(max_line_length=0)).flatten(msg)
+    return out.getvalue(), taken[0]
+
+
+def header_value(config, mpc_id, result, removed, checks, policy=None, outside=0):
+    return "%s; v=1; id=%s; checks=%s;%s removed=%s;%s result=%s" % (
         config.name, mpc_id, checks or "none", " policy=%s;" % policy if policy else "",
-        ",".join(str(n) for n in removed), result)
+        ",".join(str(n) for n in removed), " outside=%d;" % outside if outside else "", result)
 
 
 def reinject(config, sender, recipients, data):
@@ -486,7 +529,9 @@ class Daemon:
         self.busy = False                 # B runs one MPC job at a time
 
     def release(self, key, meta, verdict):
-        data = self.spool.data(key)
+        data, outside = strip_outside(self.spool.data(key))
+        if outside:
+            log.warning("id=%s: took out %d part(s) that weren't share files (sent in the clear)", meta["id"], outside)
         removed = verdict.get("removed", [])
         if removed:
             data, found = remove_attachments(data, removed)
@@ -494,7 +539,7 @@ class Daemon:
             if missing:
                 log.warning("id=%s: attachment(s) %s to remove were not in the chunk", meta["id"], missing)
         value = header_value(self.config, meta["id"], verdict["result"], removed, verdict.get("checks", ""),
-                             verdict.get("policy"))
+                             verdict.get("policy"), outside)
         data = add_header(data, HEADER, value)
         reinject(self.config, meta["sender"], meta["recipients"], data)
         self.spool.remove(key)
