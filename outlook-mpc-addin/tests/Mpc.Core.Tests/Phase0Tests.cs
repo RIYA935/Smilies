@@ -309,6 +309,20 @@ namespace Mpc.Core.Tests
         }
 
         [Test]
+        public static void ReadsTheStage2To4Header()
+        {
+            // What the relays write with engine = mpc: the stages that ran, the rule tables' version
+            // (the add-in keeps neither as a rule; policy is ignored) and the removed attachments.
+            MalwareHeader h = Parse("relay.provider-b.test; v=1; id=6F1C; checks=2,3,4; policy=1; removed=2,5; result=2305843009213693950,7");
+            Assert.Equal("relay.provider-b.test", h.Relay);
+            Assert.Equal("2,3,4", h.Checks);
+            Assert.Sequence(new[] { 2, 5 }, h.Removed, "removed");
+            Assert.Equal(MalwareResultKind.Shares, h.ResultKind);
+            Assert.Equal(2305843009213693950UL, h.BlockShare);
+            Assert.Equal(7UL, h.WarnShare);
+        }
+
+        [Test]
         public static void ReadsOtherForms()
         {
             Assert.Equal(MalwareResultKind.Unchecked, Parse("r.test.; v=1; id=A; result=unchecked").ResultKind, "unchecked");

@@ -18,9 +18,9 @@
 #             2525. Sender checks, on port 25 only: refuses clients on the lab
 #             blocklist, removes any Authentication-Results the sender wrote, checks SPF, DKIM
 #             and DMARC, and records the results in Authentication-Results (it tags; it doesn't
-#             reject). Malware checks (phase 0), on port 25 only: mpc-check, an after-queue
-#             content filter, runs the MPC job with the domain's other entry relay (port 2600)
-#             and adds X-MPC-Malware to each chunk; the job is a stub for now.
+#             reject). Malware checks (stages 2-4), on port 25 only: mpc-check, an after-queue
+#             content filter, runs the MPC job with the domain's other entry relay (mpc-check on
+#             port 2600, MP-SPDZ on 2601) and adds X-MPC-Malware to each chunk.
 set -euo pipefail
 
 ROLE='${role}'
@@ -37,6 +37,11 @@ LAB_DNS_DOMAINS='${lab_dns_domains}'
 DKIM_SELECTOR='${dkim_selector}'
 RELAY_ADDRESSES='${relay_addresses}'
 CHECK_PAIRS='${check_pairs}'
+RELAY_FILES_URL='${relay_files_url}'
+RELAY_FILES='${relay_files}'
+MPC_ENGINE='${mpc_engine}'
+MPC_PARTY='${mpc_party}'
+MPSPDZ=/opt/mp-spdz
 
 export DEBIAN_FRONTEND=noninteractive
 log() { echo "[mpc-lab] $*"; }
@@ -203,26 +208,97 @@ EOF
     "non_smtpd_milters=" \
     "milter_default_action=tempfail"
 
-  # --- Malware checks (phase 0) ---------------------------------------------------------------
+  # --- Malware checks (stages 2-4) ------------------------------------------------------------
   # Mail arriving on port 25 goes through mpc-check, an after-queue content filter (the way
   # amavisd-new runs antivirus): Postfix accepts the chunk at once and hands it over. mpc-check
   # removes any X-MPC-Malware the sender wrote, waits (up to 10 minutes) until the domain's other
-  # entry relay has the chunk with the same X-MPC-ID, runs the MPC job with it on port 2600, adds
-  # X-MPC-Malware, removes any attachment the job says to, and passes the chunk back to Postfix
-  # with sendmail (the pickup service has no content filter, so it isn't checked twice). Mail
-  # that isn't a chunk for a domain this relay checks goes straight back. Phase 0: the job is a
-  # stub returning shares of stub_verdict in /etc/mpc-check.conf (pass; or warn, block,
-  # unchecked, remove:N to test the add-in; restart mpc-check after changing it).
+  # entry relay has the chunk with the same X-MPC-ID, runs the MPC job with it (mpc-check talks
+  # on port 2600, MP-SPDZ on 2601), adds X-MPC-Malware, removes any attachment the job says to,
+  # and passes the chunk back to Postfix with sendmail (the pickup service has no content filter,
+  # so it isn't checked twice). Mail that isn't a chunk for a domain this relay checks goes
+  # straight back. engine = stub in /etc/mpc-check.conf returns stub_verdict instead, to test
+  # the add-in (restart mpc-check after changing it).
   id mpccheck >/dev/null 2>&1 || useradd --system --no-create-home --home-dir /nonexistent --shell /usr/sbin/nologin mpccheck
-  install -d -o mpccheck -g mpccheck -m 0750 /var/spool/mpc-check
-  cat > /usr/local/sbin/mpc-check <<'MPCCHECK'
-${mpc_check_script}
-MPCCHECK
+  install -d -o mpccheck -g mpccheck -m 0750 /var/spool/mpc-check /var/lib/mpc-check
+  install -d -m 0755 /usr/local/lib/mpc-check
+
+  # The scripts come from the lab's S3 bucket (too big for user data), checked against the
+  # SHA-256 sums OpenTofu computed from the files in the repository.
+  fetch() { # url file sha256
+    for _ in $(seq 1 30); do
+      if curl -fsSL --max-time 300 -o "$2.part" "$1" && echo "$3  $2.part" | sha256sum -c --quiet -; then
+        mv "$2.part" "$2"
+        return 0
+      fi
+      sleep 10
+    done
+    log "could not fetch $1"
+    return 1
+  }
+  echo "$RELAY_FILES" | while read -r name sum; do
+    [ -n "$name" ] || continue
+    if [ "$name" = mpc-check.py ]; then dest=/usr/local/sbin/mpc-check; else dest=/usr/local/lib/mpc-check/$name; fi
+    fetch "$RELAY_FILES_URL/$name" "$dest" "$sum"
+  done
   chmod 0755 /usr/local/sbin/mpc-check
+  chmod 0644 /usr/local/lib/mpc-check/*
+
+  # MP-SPDZ: the release's statically linked semi-party.x (x86-64 with ADX) and its compiler.
+  if [ "$MPC_ENGINE" = mpc ] && { [ "$(uname -m)" != x86_64 ] || ! grep -qw adx /proc/cpuinfo; }; then
+    log "MP-SPDZ's release binaries need an x86-64 CPU with ADX; using the stub engine"
+    MPC_ENGINE=stub
+  fi
+  if [ "$MPC_ENGINE" = mpc ] && [ -n "$MPC_PARTY" ]; then
+    if [ ! -x "$MPSPDZ/semi-party.x" ]; then
+      fetch '${mpspdz_url}' /tmp/mp-spdz.tar.xz '${mpspdz_sha256}'
+      rm -rf /tmp/mp-spdz && mkdir /tmp/mp-spdz
+      tar -xJf /tmp/mp-spdz.tar.xz -C /tmp/mp-spdz --strip-components=1 \
+        mp-spdz-${mpspdz_version}/compile.py mp-spdz-${mpspdz_version}/Compiler mp-spdz-${mpspdz_version}/License.txt \
+        mp-spdz-${mpspdz_version}/bin/Linux-adx/semi-party.x
+      install -d "$MPSPDZ/Programs/Source"
+      cp -r /tmp/mp-spdz/compile.py /tmp/mp-spdz/Compiler /tmp/mp-spdz/License.txt "$MPSPDZ/"
+      install -m 0755 /tmp/mp-spdz/bin/Linux-adx/semi-party.x "$MPSPDZ/semi-party.x"
+      rm -rf /tmp/mp-spdz /tmp/mp-spdz.tar.xz
+    fi
+    install -m 0644 /usr/local/lib/mpc-check/checks_policy.py /usr/local/lib/mpc-check/smilies_checks.mpc "$MPSPDZ/Programs/Source/"
+    chown -R mpccheck:mpccheck "$MPSPDZ"
+    # One program per number of attachments; compiled on first use, these ahead of time.
+    for n in 1 2 3; do
+      (cd "$MPSPDZ" && runuser -u mpccheck -- python3 compile.py -F 20 smilies_checks "$n" > /dev/null)
+    done
+
+    # This relay's TLS key and both parties' certificates, for each domain it checks.
+    echo "$CHECK_PAIRS" | while read -r d peer addr role; do
+      [ -n "$d" ] || continue
+      pd="/var/lib/mpc-check/$d/Player-Data"
+      install -d -o mpccheck -g mpccheck -m 0700 "$pd"
+      ln -sfn "$MPSPDZ/Programs" "/var/lib/mpc-check/$d/Programs"
+      cat > "$pd/P$MPC_PARTY.key" <<'KEY'
+${mpc_key}
+KEY
+      cat > "$pd/P0.pem" <<'CERT'
+${mpc_cert_p0}
+CERT
+      cat > "$pd/P1.pem" <<'CERT'
+${mpc_cert_p1}
+CERT
+      openssl rehash "$pd" > /dev/null
+      chown -R mpccheck:mpccheck "/var/lib/mpc-check/$d"
+      chmod 0600 "$pd/P$MPC_PARTY.key"
+    done
+  else
+    MPC_ENGINE=stub
+  fi
+
   {
     printf '[mpc-check]\nname = %s\nlisten = 0.0.0.0:2600\nspool = /var/spool/mpc-check\n' "$FQDN"
     printf 'partner_wait_seconds = 600\njob_limit_seconds = 300\n'
-    printf '; pass | warn | block | unchecked | remove:N (attachment number), to test the add-in\nstub_verdict = pass\n'
+    printf '; mpc: stages 2-4 in MP-SPDZ | stub: a fixed verdict (stub_verdict) to test the add-in\n'
+    printf 'engine = %s\n' "$MPC_ENGINE"
+    printf '; stub only: pass | warn | block | unchecked | remove:N (attachment number)\nstub_verdict = pass\n'
+    printf 'address = %s\nmpc_port = 2601\n' '${mpc_address}'
+    printf '; locked ZIPs: warn (remove if they hold an archive) | remove; the same on both relays\n'
+    printf 'encrypted_zip = %s\n' '${encrypted_zip}'
     echo "$CHECK_PAIRS" | while read -r d peer addr role; do
       [ -n "$d" ] || continue
       printf '\n[domain %s]\npeer = %s\npeer_address = %s\npeer_port = 2600\nrole = %s\n' "$d" "$peer" "$addr" "$role"
@@ -230,7 +306,7 @@ MPCCHECK
   } > /etc/mpc-check.conf
   cat > /etc/systemd/system/mpc-check.service <<'UNIT'
 [Unit]
-Description=MPC lab: malware checks with the peer relay (phase 0 stub)
+Description=MPC lab: malware checks (stages 2-4) with the peer relay
 After=network-online.target
 Wants=network-online.target
 

@@ -58,3 +58,33 @@ variable "blocked_cidrs" {
     error_message = "Each entry in blocked_cidrs must be a CIDR block such as \"10.20.4.10/32\"."
   }
 }
+
+variable "malware_engine" {
+  description = <<-EOT
+    Malware checks at the relays: "mpc" runs stages 2-4 (file type, extension, inside ZIP and
+    Office files) in MP-SPDZ on the shares; "stub" returns a fixed verdict (stub_verdict in
+    /etc/mpc-check.conf) to test the add-in.
+  EOT
+  type        = string
+  default     = "mpc"
+
+  validation {
+    condition     = contains(["mpc", "stub"], var.malware_engine)
+    error_message = "malware_engine must be \"mpc\" or \"stub\"."
+  }
+}
+
+variable "encrypted_zip" {
+  description = <<-EOT
+    Malware checks: what happens to a password-protected ZIP. "warn" (default): a warning, unless
+    it holds something named like an archive, which is removed (as Gmail does). "remove": every
+    locked ZIP is removed.
+  EOT
+  type        = string
+  default     = "warn"
+
+  validation {
+    condition     = contains(["warn", "remove"], var.encrypted_zip)
+    error_message = "encrypted_zip must be \"warn\" or \"remove\"."
+  }
+}

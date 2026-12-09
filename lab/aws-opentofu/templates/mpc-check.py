@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""MPC lab: malware checks at the recipient's MPC relays (phase 0: the MPC job is a stub).
+"""MPC lab: malware checks at the recipient's MPC relays (stages 2-4 in MPC, or a test stub).
 
 Runs on each entry relay as a Postfix after-queue content filter, the way amavisd-new runs
 antivirus: the relay accepts a chunk at once, and this program checks it before passing it on.
@@ -21,12 +21,19 @@ the job; past either, the chunk goes on with result=unchecked.
 
 The header (one per chunk, named after this relay like Authentication-Results):
 
-  X-MPC-Malware: relay.provider-a.test; v=1; id=<X-MPC-ID>; checks=none; removed=; result=<b>,<w>
+  X-MPC-Malware: relay.provider-a.test; v=1; id=<X-MPC-ID>; checks=2,3,4; policy=1; removed=2;
+                 result=<b>,<w>
 
 result holds this relay's shares mod p = 2^61 - 1 of two bits, block and warn; the Outlook
-add-in adds the shares of all chunks, so neither relay learns the verdict. The stub job makes
-shares of a fixed verdict (stub_verdict in the configuration: pass, warn, block, unchecked or
-remove:N), to test the add-in's actions before the real checks exist.
+add-in adds the shares of all chunks, so neither relay learns the verdict. removed lists the
+attachments both relays took out (the only thing the job opens).
+
+Two engines (engine in the configuration):
+  mpc   stages 2-4 (file type, extension, inside ZIP and Office files), run by both relays in
+        MP-SPDZ on their shares (checks_mpc.py, smilies_checks.mpc). A sends B "start", both run
+        their party, then A asks B to "confirm" they agree on the removed list.
+  stub  shares of a fixed verdict (stub_verdict: pass, warn, block, unchecked or remove:N), to
+        test the add-in's actions.
 
 Standard library only. Configuration: /etc/mpc-check.conf (see load_config).
 """
@@ -41,6 +48,7 @@ import logging
 import os
 import re
 import secrets
+import shutil
 import socket
 import socketserver
 import subprocess
@@ -69,6 +77,13 @@ class Config:
         self.job_limit = 300.0
         self.poll = 2.0
         self.stub_verdict = "pass"
+        self.engine = "stub"
+        self.address = ""                     # this relay's address, for the MPC connection
+        self.mpc_port = 2601
+        self.mpspdz = "/opt/mp-spdz"           # MP-SPDZ: compiler, Programs, semi-party.x
+        self.checks_lib = "/usr/local/lib/mpc-check"
+        self.work = "/var/lib/mpc-check"      # <domain>/ (Player-Data, Programs) and jobs/
+        self.encrypted_zip = "warn"
         self.domains = {}  # domain -> {"peer", "peer_address", "peer_port", "role"}
 
 
@@ -81,7 +96,11 @@ def load_config(path):
     spool = /var/spool/mpc-check
     partner_wait_seconds = 600
     job_limit_seconds = 300
-    stub_verdict = pass                 ; pass | warn | block | unchecked | remove:N
+    engine = mpc                        ; mpc | stub
+    stub_verdict = pass                 ; stub only: pass | warn | block | unchecked | remove:N
+    address = 10.20.1.10                ; mpc: this relay's address for the MPC connection
+    mpc_port = 2601                     ; mpc: MP-SPDZ port (the same on both relays)
+    encrypted_zip = warn                ; mpc: warn | remove (locked ZIPs; both relays alike)
 
     [domain blue.mpc]                   ; one section per mail domain this relay checks
     peer = relay.provider-b.test
@@ -104,6 +123,17 @@ def load_config(path):
     c.job_limit = float(s.get("job_limit_seconds", c.job_limit))
     c.poll = float(s.get("poll_seconds", c.poll))
     c.stub_verdict = s.get("stub_verdict", c.stub_verdict).strip().lower()
+    c.engine = s.get("engine", c.engine).strip().lower()
+    if c.engine not in ("mpc", "stub"):
+        raise SystemExit("mpc-check: engine must be mpc or stub")
+    c.address = s.get("address", c.address).strip()
+    c.mpc_port = int(s.get("mpc_port", c.mpc_port))
+    c.mpspdz = s.get("mpspdz", c.mpspdz)
+    c.checks_lib = s.get("checks_lib", c.checks_lib)
+    c.work = s.get("work", c.work)
+    c.encrypted_zip = s.get("encrypted_zip", c.encrypted_zip).strip().lower()
+    if c.encrypted_zip not in ("warn", "remove"):
+        raise SystemExit("mpc-check: encrypted_zip must be warn or remove")
     for section in cp.sections():
         if not section.startswith("domain "):
             continue
@@ -115,6 +145,7 @@ def load_config(path):
             "peer": d.get("peer", "").strip().rstrip("."),
             "peer_address": d.get("peer_address", "").strip(),
             "peer_port": int(d.get("peer_port", "2600")),
+            "peer_mpc_port": int(d.get("peer_mpc_port", str(c.mpc_port))),
             "role": role,
         }
     return c
@@ -199,9 +230,10 @@ def remove_attachments(data, numbers):
     return out.getvalue(), sorted(found)
 
 
-def header_value(config, mpc_id, result, removed, checks):
-    return "%s; v=1; id=%s; checks=%s; removed=%s; result=%s" % (
-        config.name, mpc_id, checks, ",".join(str(n) for n in removed), result)
+def header_value(config, mpc_id, result, removed, checks, policy=None):
+    return "%s; v=1; id=%s; checks=%s;%s removed=%s; result=%s" % (
+        config.name, mpc_id, checks or "none", " policy=%s;" % policy if policy else "",
+        ",".join(str(n) for n in removed), result)
 
 
 def reinject(config, sender, recipients, data):
@@ -297,14 +329,22 @@ class Spool:
                 pass
 
 
-# --- The MPC job (phase 0: a stub) ---------------------------------------------------------------
+# --- The MPC job --------------------------------------------------------------------------------
+
+UNCHECKED = {"result": "unchecked", "removed": [], "checks": ""}
+
+
+def zero_shares():
+    """Fresh shares of block = warn = 0: (A's result, B's result)."""
+    r_block, r_warn = secrets.randbelow(P), secrets.randbelow(P)
+    return "%d,%d" % (r_block, r_warn), "%d,%d" % ((-r_block) % P, (-r_warn) % P)
+
 
 def stub_job(config):
     """Shares of a fixed verdict: (result for A, result for B, removed, checks).
 
-    Replaced stage by stage by the real MPC job, which A and B run together over the peer
-    connection. The relays never see the verdict bits in shares mode; here A picks them from the
-    configuration, which is fine for a stub that checks nothing."""
+    For tests of the add-in. The relays never see the verdict bits with the mpc engine; here A
+    picks them from the configuration, which is fine for a stub that checks nothing."""
     mode = config.stub_verdict
     removed = []
     if mode == "unchecked":
@@ -321,6 +361,56 @@ def stub_job(config):
     a = "%d,%d" % (r_block, r_warn)
     b = "%d,%d" % ((bits[0] - r_block) % P, (bits[1] - r_warn) % P)
     return a, b, removed, "none"
+
+
+_checks = None
+
+
+def checks(config):
+    """checks_mpc, the MPC side of stages 2-4 (installed next to checks_policy.py)."""
+    global _checks
+    if _checks is None:
+        sys.path.insert(0, config.checks_lib)
+        import checks_mpc
+        _checks = checks_mpc
+    return _checks
+
+
+def chunk_total(data):
+    """m from X-MPC-Chunk "[n/m]", or None."""
+    m = re.search(r"(\d+)\s*/\s*(\d+)", get_header(data, "X-MPC-Chunk") or "")
+    return int(m.group(2)) if m else None
+
+
+def mpc_hosts(config, peer):
+    """MP-SPDZ addresses of party 0 (role A) and party 1 (role B)."""
+    me = "%s:%d" % (config.address, config.mpc_port)
+    other = "%s:%d" % (peer["peer_address"], peer.get("peer_mpc_port", config.mpc_port))
+    return [me, other] if peer["role"] == "A" else [other, me]
+
+
+def run_mpc(config, domain, mpc_id, peer, shares):
+    """Runs this relay's party of the job. Returns {"result", "removed", "checks"}."""
+    cm = checks(config)
+    workdir = os.path.join(config.work, "jobs", safe_id(mpc_id))
+    party = 0 if peer["role"] == "A" else 1
+    out = cm.run_party(config.mpspdz, party, shares, mpc_hosts(config, peer), workdir, config.job_limit,
+                       strict_encrypted=config.encrypted_zip == "remove", rundir=os.path.join(config.work, domain))
+    shutil.rmtree(workdir, ignore_errors=True)
+    log.info("id=%s: MPC party %d done in %ss, removed %s", mpc_id, party, out["seconds"], out["removed"] or "none")
+    return {"result": out["result"], "removed": out["removed"], "checks": out["checks"],
+            "policy": cm.P.POLICY_VERSION}
+
+
+def job_request(config, data):
+    """What A sends B with "start", from A's chunk: (request fields, A's shares); shares None
+    means there is nothing to run (no attachments)."""
+    cm = checks(config)
+    if chunk_total(data) != 2:
+        raise cm.JobError("the message was split into %s shares, the MPC job needs 2" % chunk_total(data))
+    shares = cm.attachment_shares(data)
+    return {"summary": cm.summary(shares), "policy": cm.P.POLICY_VERSION,
+            "encrypted_zip": config.encrypted_zip}, shares
 
 
 # --- Peer protocol: one JSON line each way per connection ----------------------------------------
@@ -353,13 +443,23 @@ class PeerHandler(socketserver.StreamRequestHandler):
             op = request.get("op")
             if op == "have":
                 self.reply({"have": daemon.spool.has(domain, mpc_id) or daemon.spool.verdict(domain, mpc_id) is not None})
+            elif op == "start":
+                self.reply(daemon.start_b(domain, mpc_id, peer, request))
+            elif op == "confirm":
+                self.reply(daemon.confirm_b(domain, mpc_id, request))
             elif op == "verdict":
                 verdict = {"result": str(request["result"]), "removed": [int(n) for n in request.get("removed", [])],
                            "checks": str(request.get("checks", "")), "at": time.time()}
+                if isinstance(request.get("policy"), int):
+                    verdict["policy"] = request["policy"]
+                if not re.fullmatch(r"none|[\d,]*", verdict["checks"]):
+                    self.reply({"error": "bad checks"})
+                    return
                 if not re.fullmatch(r"unchecked|pass|warn|block|\d+,\d+", verdict["result"]):
                     self.reply({"error": "bad result"})
                     return
-                daemon.spool.save_verdict(domain, mpc_id, verdict)
+                with daemon.lock:
+                    daemon.spool.save_verdict(domain, mpc_id, verdict)
                 self.reply({"ok": True})
                 daemon.wake.set()
             else:
@@ -382,6 +482,8 @@ class Daemon:
         self.spool = Spool(config.spool)
         self.wake = threading.Event()
         self.stop = threading.Event()
+        self.lock = threading.Lock()      # verdict files written by B's job thread and handlers
+        self.busy = False                 # B runs one MPC job at a time
 
     def release(self, key, meta, verdict):
         data = self.spool.data(key)
@@ -391,11 +493,106 @@ class Daemon:
             missing = sorted(set(removed) - set(found))
             if missing:
                 log.warning("id=%s: attachment(s) %s to remove were not in the chunk", meta["id"], missing)
-        value = header_value(self.config, meta["id"], verdict["result"], removed, verdict.get("checks", ""))
+        value = header_value(self.config, meta["id"], verdict["result"], removed, verdict.get("checks", ""),
+                             verdict.get("policy"))
         data = add_header(data, HEADER, value)
         reinject(self.config, meta["sender"], meta["recipients"], data)
         self.spool.remove(key)
         log.info("id=%s domain=%s passed on after %.1fs: %s", meta["id"], meta["domain"], time.time() - meta["arrived"], value)
+
+    # --- role B ---
+
+    def start_b(self, domain, mpc_id, peer, request):
+        """A asks B to run its party. Checks both relays hold the same attachments under the
+        same policy, then runs the job in a thread; A asks for the outcome with "confirm", and
+        only then does B's chunk go on (states: running, ran, done)."""
+        if self.config.engine != "mpc":
+            return {"error": "engine is " + self.config.engine}
+        with self.lock:
+            current = self.spool.verdict(domain, mpc_id)
+            if current is not None:
+                return {"ok": True} if current.get("state") == "running" else {"error": "this chunk is already done"}
+            if self.busy:
+                return {"busy": True}
+            item = next(((k, m) for k, m in self.spool.items() if m["domain"] == domain and m["id"] == mpc_id), None)
+            if item is None:
+                return {"error": "no such chunk"}
+            try:
+                mine, shares = job_request(self.config, self.spool.data(item[0]))
+            except Exception as e:
+                return {"error": str(e)}
+            for field in ("summary", "policy", "encrypted_zip"):
+                if request.get(field) != mine[field]:
+                    return {"error": "%s differs: %r here, %r there" % (field, mine[field], request.get(field))}
+            self.spool.save_verdict(domain, mpc_id, {"state": "running", "at": time.time()})
+            self.busy = True
+        threading.Thread(target=self.run_b, args=(domain, mpc_id, peer, shares), daemon=True).start()
+        return {"ok": True}
+
+    def run_b(self, domain, mpc_id, peer, shares):
+        try:
+            verdict = run_mpc(self.config, domain, mpc_id, peer, shares)
+        except Exception as e:
+            log.warning("id=%s: MPC job failed: %s", mpc_id, e)
+            verdict = dict(UNCHECKED)
+        verdict.update(state="ran", at=time.time())   # B's chunk goes on once A confirms
+        with self.lock:
+            current = self.spool.verdict(domain, mpc_id)
+            if current is not None and current.get("state") == "running":  # A may have given up already
+                self.spool.save_verdict(domain, mpc_id, verdict)
+            self.busy = False
+        self.wake.set()
+
+    def confirm_b(self, domain, mpc_id, request):
+        """A ran its party and asks whether B got the same; if so both chunks go on."""
+        with self.lock:
+            v = self.spool.verdict(domain, mpc_id)
+            if v is None or v.get("state") == "running":
+                return {"wait": True}
+            if v.get("state") == "done":
+                return {"ok": True} if v["result"] != "unchecked" else {"failed": "already passed on unchecked"}
+            if v["result"] == "unchecked":
+                answer = {"failed": "the job failed here"}
+            elif sorted(v.get("removed", [])) != sorted(int(n) for n in request.get("removed", [])):
+                answer = {"failed": "removed lists differ: %s here" % v.get("removed")}
+            else:
+                v["state"] = "done"
+                self.spool.save_verdict(domain, mpc_id, v)
+                self.wake.set()
+                return {"ok": True}
+            # A will send "unchecked" next; until then, keep this chunk.
+            return answer
+
+    # --- role A ---
+
+    def start_a(self, key, meta, peer):
+        """A's side of a new job: a verdict in state "sending" (B gets peer_result with
+        "verdict") or "confirm" (both ran their party), or None to try again later."""
+        domain, mpc_id = meta["domain"], meta["id"]
+        if self.config.engine == "stub":
+            mine, theirs, removed, checks_done = stub_job(self.config)
+            return {"result": mine, "removed": removed, "checks": checks_done, "state": "sending", "peer_result": theirs}
+        try:
+            request, shares = job_request(self.config, self.spool.data(key))
+            if not shares:
+                mine, theirs = zero_shares()
+                return {"result": mine, "removed": [], "checks": checks(self.config).CHECKS, "state": "sending",
+                        "peer_result": theirs, "policy": request["policy"]}
+            try:
+                answer = ask_peer(peer, dict(request, op="start", domain=domain, id=mpc_id))
+            except OSError as e:
+                log.info("id=%s: will retry starting the job (%s)", mpc_id, e)
+                return None
+            if answer.get("busy"):
+                return None
+            if not answer.get("ok"):
+                raise checks(self.config).JobError("the peer refused: %s" % answer.get("error"))
+            verdict = run_mpc(self.config, domain, mpc_id, peer, shares)
+            verdict["state"] = "confirm"
+            return verdict
+        except Exception as e:
+            log.warning("id=%s: MPC job failed, passing it on unchecked: %s", mpc_id, e)
+            return dict(UNCHECKED, state="sending", peer_result="unchecked")
 
     def step(self):
         now = time.time()
@@ -409,23 +606,38 @@ class Daemon:
                     continue
                 if peer is None or now - meta["arrived"] > self.config.partner_wait:
                     log.warning("id=%s: no result from the peer relay in time; passing it on unchecked", mpc_id)
-                    self.release(key, meta, {"result": "unchecked", "removed": [], "checks": ""})
+                    self.release(key, meta, UNCHECKED)
                     continue
                 if peer["role"] != "A":
-                    continue  # B waits for A's verdict
+                    continue  # B waits for A
                 if verdict is None:
                     if not ask_peer(peer, {"op": "have", "domain": domain, "id": mpc_id}).get("have"):
                         continue
                     started = time.time()
-                    mine, theirs, removed, checks = stub_job(self.config)
+                    verdict = self.start_a(key, meta, peer)
+                    if verdict is None:
+                        continue
                     if time.time() - started > self.config.job_limit:
-                        mine = theirs = "unchecked"
-                    verdict = {"result": mine, "removed": removed, "checks": checks, "at": now,
-                               "state": "sending", "peer_result": theirs}
+                        verdict = dict(UNCHECKED, state="sending", peer_result="unchecked")
+                    verdict["at"] = now
+                    self.spool.save_verdict(domain, mpc_id, verdict)
+                if verdict.get("state") == "confirm":
+                    answer = ask_peer(peer, {"op": "confirm", "domain": domain, "id": mpc_id,
+                                             "removed": verdict["removed"]})
+                    if answer.get("wait"):
+                        continue
+                    if answer.get("ok"):
+                        verdict["state"] = "done"
+                        self.spool.save_verdict(domain, mpc_id, verdict)
+                        self.release(key, meta, verdict)
+                        continue
+                    log.warning("id=%s: the peer's job disagrees (%s); passing it on unchecked", mpc_id, answer.get("failed"))
+                    verdict = dict(UNCHECKED, state="sending", peer_result="unchecked", at=now)
                     self.spool.save_verdict(domain, mpc_id, verdict)
                 # Hand B its share; once B has it, A's chunk goes on too.
                 answer = ask_peer(peer, {"op": "verdict", "domain": domain, "id": mpc_id, "result": verdict["peer_result"],
-                                         "removed": verdict["removed"], "checks": verdict["checks"]})
+                                         "removed": verdict["removed"], "checks": verdict["checks"],
+                                         "policy": verdict.get("policy")})
                 if answer.get("ok"):
                     verdict["state"] = "done"
                     verdict.pop("peer_result", None)
@@ -484,7 +696,7 @@ def cmd_status(config, args):
 
 
 def main(argv=None):
-    parser = argparse.ArgumentParser(description="MPC lab malware checks (phase 0 stub)")
+    parser = argparse.ArgumentParser(description="MPC lab malware checks (stages 2-4)")
     parser.add_argument("--config", default=DEFAULT_CONFIG)
     sub = parser.add_subparsers(dest="command", required=True)
     e = sub.add_parser("enqueue")

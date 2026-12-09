@@ -1,0 +1,193 @@
+# Malware checks, stages 2-4, as an MP-SPDZ program for the two MPC relays (policy 1).
+#
+# Compile (from the MP-SPDZ directory, with checks_policy.py in Programs/Source):
+#     ./compile.py -F 20 smilies_checks N          N = number of attachments
+# Run, on relay A and relay B:
+#     semi-party.x -N 2 -p 0|1 -P 2305843009213693951 -ip HOSTS -OF out smilies_checks-N
+#
+# The rules are those of checks_ref.py, which this must match bit for bit; the tables come from
+# checks_policy.py. All arithmetic is mod p = 2^61 - 1. Every comparison is on a value of at most
+# 17 bits, which leaves 40 bits of statistical security inside the field.
+#
+# Inputs, in this order (checks_mpc.write_inputs writes them):
+#   party 0 only: N values, 1 where the attachment has at least 8 bytes (public); 1 value, the
+#                 encrypted-ZIP policy (1 = remove every locked ZIP; public)
+#   both:         their share bytes (0-255) of the head region (N x (HEAD + GAP)), the tail region
+#                 (N x (TAIL + GAP)) and the fixed bytes (position-major: position k of
+#                 attachment s at k * N + s)
+#   party 1 only: two random values below p, party 1's shares of the block and warn results
+# Outputs (-OF out writes them to out-P<party>-0):
+#   both:         "remove <list of N bits>"   (opened: which attachments to strip)
+#   party 0 only: "shares <block> <warn>"     party 0's shares mod p; party 1's are its inputs
+
+import sys
+sys.path.insert(0, 'Programs/Source')
+import checks_policy as P
+
+program.use_edabit(True)
+program.set_security(40)
+
+N = int(program.args[1])
+RH = P.HEAD + P.GAP
+RT = P.TAIL + P.GAP
+NF = len(P.FIXED)
+LMAX = max(len(p) for pats in P.TAIL_PATTERNS.values() for p in pats)
+assert LMAX < P.GAP
+
+# --- Inputs -----------------------------------------------------------------------------------
+
+lnk_ok = sint.get_input_from(0, size=N).reveal()
+strict = sint.get_input_from(0).reveal()
+
+
+def rebuild(n):
+    """Reads both parties' share bytes for n bytes and rebuilds the real bytes as shared bits:
+    s = a + b is at most 510, so its 9-bit decomposition is exact; the low 8 bits are
+    (a + b) mod 256, the real byte. Returns 8 Arrays of shared bits, bit 0 first."""
+    a = sint.get_input_from(0, size=n)
+    b = sint.get_input_from(1, size=n)
+    planes = []
+    for bit in (a + b).bit_decompose(9)[:8]:
+        arr = sint.Array(n)
+        arr.assign_vector(bit)
+        planes.append(arr)
+    break_point()       # long vectors: make sure every write lands before the first read
+    return planes
+
+
+H = rebuild(N * RH)
+T = rebuild(N * RT)
+FX = rebuild(NF * N)
+r_block = sint.get_input_from(1)
+r_warn = sint.get_input_from(1)
+
+# --- Matching ---------------------------------------------------------------------------------
+
+
+def diff_count(planes, start, size, pattern, caseless, stride=1):
+    """Number of differing bits between the pattern and the bytes at start + j, for the size
+    windows j (a vector); byte k of the pattern is compared with the byte at start + k * stride +
+    j. Letters in caseless patterns skip bit 5."""
+    pattern = P.pattern_bytes(pattern)
+    count = 0
+    for k, c in enumerate(pattern):
+        for bit in range(8):
+            if caseless and P.letter(c) and bit == 5:
+                continue
+            v = planes[bit].get_vector(start + k * stride, size)
+            count = count + ((1 - v) if (c >> bit) & 1 else v)
+    return count
+
+
+def windows(planes, total, pattern, caseless):
+    """Match bit for every window start in a region (vector of total - LMAX + 1 bits)."""
+    return diff_count(planes, 0, total - LMAX + 1, pattern, caseless).equal(0, 8)
+
+
+def per_attachment(vec, stride):
+    """Sums of vec over each attachment's stretch [s * stride, (s + 1) * stride), as a vector."""
+    arr = sint.Array(len(vec))
+    arr.assign_vector(vec)
+    break_point()
+    sums = [arr.get_vector(s * stride, min(stride, len(vec) - s * stride)).sum() for s in range(N)]
+    return sint.concat(sums) if N > 1 else sums[0]
+
+
+def fixed(region, k, pattern, caseless=False):
+    """Match bit (vector over attachments) for the pattern at fixed position k of a region."""
+    pos = P.fixed_index(region, k)
+    return diff_count(FX, pos * N, N, pattern, caseless, stride=N).equal(0, 8)
+
+
+def fixed_bit(region, k, bit):
+    return FX[bit].get_vector(P.fixed_index(region, k) * N, N)
+
+
+def any_(vec, bits):
+    return 1 - vec.equal(0, bits)
+
+
+# --- Stage 2: family ---------------------------------------------------------------------------
+
+fam = {}
+for name, sigs in P.OFFSET0:
+    hit = 0
+    for sig in sigs:
+        hit = hit + fixed("head", 0, sig)
+    fam[name] = hit * lnk_ok if name == "LNK" else hit
+off0 = sum(fam[f] for f, _ in P.OFFSET0)
+pdf_any = any_(per_attachment(windows(H, N * RH, P.PDF_MAGIC, False), RH), 11)
+fam["PDF"] = pdf_any * (1 - off0)
+fam["ISO"] = fixed("iso", 0, P.ISO_MAGIC)
+count2 = off0 + fam["PDF"]
+polyglot = count2 * fam["ISO"]
+has_magic = count2 + fam["ISO"] - polyglot
+fam["NONE"] = 1 - has_magic
+exec_ = sum(fam[f] for f in P.EXEC_FAMILIES)
+
+# --- Stage 3: extension ------------------------------------------------------------------------
+
+name0 = P.NAME_FIELD - P.NAME_TAIL - 2
+e = {ext: fixed("name", name0 + P.NAME_TAIL - len(ext), ext, caseless=True) for ext, _ in P.EXTENSIONS}
+known = sum(e.values())
+blocked = sum(e[x] for x, fams in P.EXTENSIONS if fams is None)
+allowed = sum(e[x] * sum(fam[f] for f in fams) for x, fams in P.EXTENSIONS if fams is not None)
+mismatch = sum(e[x] for x, fams in P.EXTENSIONS if fams is not None) - allowed
+trailing = sum(fixed("name", P.NAME_END, t) for t in P.TRAILING)
+unknown_with_magic = (1 - known) * has_magic
+macro_ext = sum(e[x] for x in P.MACRO_EXTENSIONS)
+
+# --- Stage 4: inside ZIPs ----------------------------------------------------------------------
+
+eocd_end = fixed("eocd", 0, P.EOCD_MAGIC)
+size_bits = [fixed_bit("eocd", P.EOCD_SIZE_OFFSET + i // 8, i % 8) for i in range(32)]
+high = sum(size_bits[13:])
+low = sum(size_bits[i] * (1 << i) for i in range(13))
+fits = high.equal(0, 5) * low.less_than(P.DIR_FITS + 1, 14)
+cd_ok = eocd_end * fits
+zip_appended = eocd_end * (1 - fam["ZIP"])
+
+hit = {}
+for cat, pats in P.TAIL_PATTERNS.items():
+    total = sum(windows(T, N * RT, p, True) for p in pats)
+    hit[cat] = any_(per_attachment(total, RT), 17)
+
+first_enc = fixed("head", 0, P.ZIP_LOCAL) * fixed_bit("head", P.LOCAL_FLAGS, 0)
+v = N * RT - P.CD_FLAGS
+cd_enc = diff_count(T, 0, v, P.CD_HEADER, False).equal(0, 8) * T[0].get_vector(P.CD_FLAGS, v)
+encrypted = any_(first_enc + per_attachment(cd_enc, RT), 13)
+
+office_missing = 0
+for folder, (x, y) in P.OFFICE.items():
+    office_missing = office_missing + (e[x] + e[y]) * cd_ok * (1 - hit[folder])
+vba_bad = sum(e[x] for x in P.NO_MACRO_TYPES) * hit["vba"]
+vba_warn = hit["vba"] - vba_bad
+enc_nested = encrypted * hit["nested"]
+enc_remove = strict * encrypted + (1 - strict) * enc_nested
+enc_warn = encrypted - enc_remove
+zip_remove = office_missing + vba_bad + hit["jar"] + hit["risky"] + enc_remove
+zip_warn = vba_warn + hit["nested"] + hit["ambiguous"] + enc_warn + (1 - cd_ok)
+
+# --- Verdicts ----------------------------------------------------------------------------------
+
+remove_sum = exec_ + polyglot + zip_appended + blocked + mismatch + trailing + fam["ZIP"] * zip_remove
+warn_sum = unknown_with_magic + macro_ext + sum(fam[f] for f in P.WARN_FAMILIES) + fam["ZIP"] * zip_warn
+remove = any_(remove_sum, 6)
+warn_each = any_(warn_sum, 6)
+kept_warn = (1 - remove) * warn_each
+warn = any_(sum(kept_warn) if N > 1 else kept_warn, 6)
+block = sint(0)                      # stages 2-4 never block; stage 5 will
+
+if 'debug' in program.args:       # for tests only: opens every intermediate bit
+    named = dict(fam)
+    named.update(exec=exec_, polyglot=polyglot, zip_appended=zip_appended, blocked=blocked, mismatch=mismatch,
+                 trailing=trailing, unknown_with_magic=unknown_with_magic, macro_ext=macro_ext, eocd_end=eocd_end,
+                 cd_ok=cd_ok, encrypted=encrypted, office_missing=office_missing, vba_bad=vba_bad,
+                 vba_warn=vba_warn, enc_remove=enc_remove, enc_warn=enc_warn, remove=remove, warn=warn_each)
+    named.update(('hit_' + k, v) for k, v in hit.items())
+    for key in sorted(named):
+        print_ln('debug %s %s', key, sint(0) + named[key] if isinstance(named[key], int) else named[key].reveal())
+
+print_ln('policy %s', P.POLICY_VERSION)
+print_ln('remove %s', remove.reveal())
+print_ln_to(0, 'shares %s %s', (block - r_block).reveal_to(0), (warn - r_warn).reveal_to(0))

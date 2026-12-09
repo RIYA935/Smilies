@@ -22,10 +22,10 @@
 # Authentication-Results; the recipient's mail server keeps only its own relays' results; the
 # Outlook add-in rejoins a message only when every chunk passed.
 #
-# Malware checks (phase 0): a mail domain's two entry relays (relay-a and relay-b for blue.mpc)
-# hold the two shares of each chunk, so they run the checks together (port 2600) as an
-# after-queue content filter, and add X-MPC-Malware to each chunk. The MPC job is a stub that
-# returns shares of "pass" (or of a verdict set for testing) until stages 2 to 9 are built.
+# Malware checks (stages 2-4): a mail domain's two entry relays (relay-a and relay-b for blue.mpc)
+# hold the two shares of each chunk, so they run the checks together as an after-queue content
+# filter (mpc-check on port 2600, MP-SPDZ on 2601) and add X-MPC-Malware to each chunk: file
+# type, extension and ZIP/Office contents (stages 2-4), on the shares, in MPC.
 # Mail between the servers stays on private addresses inside the VPC.
 # All lab names (green.mpc, blue.mpc, provider-a.test .. provider-d.test) exist only in the lab DNS; the servers
 # never ask the internet about them.
@@ -182,10 +182,11 @@ locals {
     for d in keys(local.mpc_srv) : d => join("|", [for r in local.mpc_srv[d] : replace(local.hosts[r].fqdn, ".", "\\.")])
   }
 
-  # Malware checks (phase 0). A mail domain's two entry relays (its _mpc1 and _mpc2 relays)
+  # Malware checks (stages 2-4). A mail domain's two entry relays (its _mpc1 and _mpc2 relays)
   # hold the two shares of each chunk sent to it, so they are the pair that runs the MPC job,
-  # talking to each other on port 2600. The _mpc1 relay has role A and drives the job. One line
-  # per domain a relay checks: "<domain> <peer name> <peer address> <role>".
+  # talking to each other on port 2600 (mpc-check) and 2601 (MP-SPDZ). The _mpc1 relay has role
+  # A, drives the job and is MP-SPDZ party 0. One line per domain a relay checks:
+  # "<domain> <peer name> <peer address> <role>".
   check_peer = {
     for k, h in local.hosts : k => {
       for d, relays in local.mpc_srv : d => relays[1 - index(relays, k)]
@@ -198,6 +199,33 @@ locals {
       "${d} ${local.hosts[peers[d]].fqdn} ${local.private_ip[peers[d]]} ${local.mpc_srv[d][0] == k ? "A" : "B"}"
     ])
   }
+
+  # MP-SPDZ party of each checking relay (0 for role A, 1 for B) and the two TLS certificates of
+  # its pair. A relay checks one domain in this lab.
+  mpc_party = {
+    for k, peers in local.check_peer : k => (local.mpc_srv[keys(peers)[0]][0] == k ? 0 : 1)
+    if length(peers) > 0
+  }
+  mpc_pair = {
+    for k, peers in local.check_peer : k => local.mpc_srv[keys(peers)[0]] if length(peers) > 0
+  }
+
+  # The relays' scripts are too big for EC2 user data (16 KB); they are put in an S3 bucket that
+  # only this VPC can read, and each relay checks them against these SHA-256 sums.
+  relay_files = {
+    "mpc-check.py"       = "templates/mpc-check.py"
+    "checks_policy.py"   = "checks/checks_policy.py"
+    "checks_mpc.py"      = "checks/checks_mpc.py"
+    "smilies_checks.mpc" = "checks/smilies_checks.mpc"
+  }
+  # Without Windows line endings, whatever Git did on checkout: the files run on Linux.
+  relay_file_content = { for n, p in local.relay_files : n => replace(file("${path.module}/${p}"), "\r\n", "\n") }
+  relay_file_sums    = join("\n", [for n in sort(keys(local.relay_file_content)) : "${n} ${sha256(local.relay_file_content[n])}"])
+
+  # MP-SPDZ release the relays install (x86-64 binaries; their CPU needs ADX, which t3 has).
+  mpspdz_version = "0.4.4"
+  mpspdz_url     = "https://github.com/data61/MP-SPDZ/releases/download/v0.4.4/mp-spdz-0.4.4.tar.xz"
+  mpspdz_sha256  = "73d6473526101b4433999fc4f7521fdfdc53ddf018e5f64480518d6293f62760"
 
   az   = sort(data.aws_ec2_instance_type_offerings.this.locations)[0]
   arch = contains(data.aws_ec2_instance_type.this.supported_architectures, "arm64") ? "arm64" : "amd64"
@@ -247,6 +275,25 @@ resource "tls_private_key" "dkim" {
   for_each  = local.mail_domains
   algorithm = "RSA"
   rsa_bits  = 2048
+}
+
+# MP-SPDZ connects the two relays of a pair over TLS: one key and certificate per relay, with the
+# party name ("P0" or "P1") MP-SPDZ expects. Each relay gets its own key and both certificates.
+resource "tls_private_key" "mpc" {
+  for_each    = local.mpc_party
+  algorithm   = "ECDSA"
+  ecdsa_curve = "P256"
+}
+
+resource "tls_self_signed_cert" "mpc" {
+  for_each              = local.mpc_party
+  private_key_pem       = tls_private_key.mpc[each.key].private_key_pem
+  validity_period_hours = 24 * 365 * 5
+  allowed_uses          = ["digital_signature", "key_encipherment", "server_auth", "client_auth"]
+
+  subject {
+    common_name = "P${each.value}"
+  }
 }
 
 resource "random_password" "mail" {
@@ -301,6 +348,61 @@ resource "aws_route_table_association" "lab" {
   for_each       = aws_subnet.lab
   subnet_id      = each.value.id
   route_table_id = aws_route_table.public.id
+}
+
+# ---------------------------------------------------------------------------------------------
+# Files for the relays: an S3 bucket only this VPC can read (through a gateway endpoint)
+# ---------------------------------------------------------------------------------------------
+
+resource "random_id" "files" {
+  byte_length = 4
+}
+
+resource "aws_s3_bucket" "files" {
+  bucket        = "${var.name_prefix}-files-${random_id.files.hex}"
+  force_destroy = true # tofu destroy removes it with its files
+}
+
+resource "aws_vpc_endpoint" "s3" {
+  vpc_id            = aws_vpc.lab.id
+  service_name      = "com.amazonaws.${var.region}.s3"
+  vpc_endpoint_type = "Gateway"
+  route_table_ids   = [aws_route_table.public.id]
+
+  tags = { Name = "${var.name_prefix}-s3" }
+}
+
+# Anyone may read relay/* but only through this VPC's endpoint, which AWS does not count as
+# public access, so it works with S3 Block Public Access on.
+data "aws_iam_policy_document" "files" {
+  statement {
+    actions   = ["s3:GetObject"]
+    resources = ["${aws_s3_bucket.files.arn}/relay/*"]
+
+    principals {
+      type        = "*"
+      identifiers = ["*"]
+    }
+
+    condition {
+      test     = "StringEquals"
+      variable = "aws:SourceVpce"
+      values   = [aws_vpc_endpoint.s3.id]
+    }
+  }
+}
+
+resource "aws_s3_bucket_policy" "files" {
+  bucket = aws_s3_bucket.files.id
+  policy = data.aws_iam_policy_document.files.json
+}
+
+resource "aws_s3_object" "relay" {
+  for_each     = local.relay_file_content
+  bucket       = aws_s3_bucket.files.id
+  key          = "relay/${each.key}"
+  content      = each.value
+  content_type = "text/plain; charset=utf-8"
 }
 
 # ---------------------------------------------------------------------------------------------
@@ -482,10 +584,20 @@ resource "aws_instance" "lab" {
     relay_addresses    = local.relay_addresses
     blocked_cidrs      = var.blocked_cidrs
 
-    # Malware checks (phase 0)
-    check_pairs = lookup(local.check_pairs, each.key, "")
-    # Without Windows line endings, whatever Git did on checkout: the script runs on Linux.
-    mpc_check_script = each.value.role == "relay" ? replace(file("${path.module}/templates/mpc-check.py"), "\r\n", "\n") : ""
+    # Malware checks (stages 2-4)
+    check_pairs     = lookup(local.check_pairs, each.key, "")
+    relay_files_url = "https://${aws_s3_bucket.files.bucket}.s3.${var.region}.amazonaws.com/relay"
+    relay_files     = each.value.role == "relay" ? local.relay_file_sums : ""
+    mpc_engine      = var.malware_engine
+    encrypted_zip   = var.encrypted_zip
+    mpc_address     = local.private_ip[each.key]
+    mpc_party       = contains(keys(local.mpc_party), each.key) ? tostring(local.mpc_party[each.key]) : ""
+    mpc_key         = contains(keys(local.mpc_party), each.key) ? trimspace(tls_private_key.mpc[each.key].private_key_pem) : ""
+    mpc_cert_p0     = contains(keys(local.mpc_party), each.key) ? trimspace(tls_self_signed_cert.mpc[local.mpc_pair[each.key][0]].cert_pem) : ""
+    mpc_cert_p1     = contains(keys(local.mpc_party), each.key) ? trimspace(tls_self_signed_cert.mpc[local.mpc_pair[each.key][1]].cert_pem) : ""
+    mpspdz_version  = local.mpspdz_version
+    mpspdz_url      = local.mpspdz_url
+    mpspdz_sha256   = local.mpspdz_sha256
   }))
   user_data_replace_on_change = true
 
@@ -506,7 +618,8 @@ resource "aws_instance" "lab" {
 
   tags = { Name = "${var.name_prefix}-${each.key}" }
 
-  depends_on = [aws_route_table_association.lab, aws_iam_role_policy_attachment.ssm]
+  depends_on = [aws_route_table_association.lab, aws_iam_role_policy_attachment.ssm, aws_s3_bucket_policy.files,
+  aws_s3_object.relay, aws_vpc_endpoint.s3]
 }
 
 # Fixed public addresses for the two servers Outlook connects to, so they survive a stop/start.

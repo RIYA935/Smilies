@@ -222,65 +222,96 @@ with `554 5.7.1 … Listed on the MPC lab blocklist`, and bob gets a bounce for 
 `systemctl status opendkim opendmarc` shows the checkers, and on a mail server
 `systemctl status mpc-fromcheck` the From: check.
 
-## Malware checks (phase 0)
+## Malware checks (stages 2–4)
 
-Phase 0 builds everything around the malware checks (stages 2 to 9 of the plan), with the MPC job
-itself replaced by a **stub that checks nothing**. A mail domain's two entry relays (relay-a and
-relay-b for mail to blue.mpc) each hold one share of every chunk, so they are the pair that runs
-the checks together:
+A mail domain's two entry relays (relay-a and relay-b for mail to blue.mpc) each hold one share
+of every chunk, so they are the pair that checks the attachments together, in MPC, without either
+seeing them:
 
 ```
 alice ──► relay-a  (role A, chunk 1) ──► relay-c ──► mail.blue.mpc ──► Outlook add-in
-            ▲  port 2600: "have <X-MPC-ID>?", verdict shares
+            ▲  port 2600: mpc-check ("have", "start", "confirm", verdict)
+            │  port 2601: MP-SPDZ (relay-a is party 0, relay-b party 1)
             ▼
 alice ──► relay-b  (role B, chunk 2) ──► relay-d ──► mail.blue.mpc
 ```
 
+What runs, for every attachment (the plan is in the strategy doc's "Stages 2–4 plan" tab):
+
+- **Stage 2, file family** from the magic number: Windows/Linux/Mac programs, shortcuts (.lnk),
+  ZIP (and so docx, xlsx, pptx, jar, odt), old Office (OLE), PDF (anywhere in the first 1,024
+  bytes), RAR, 7z, gzip, CAB, RTF, OneNote, ISO images, scripts (`#!`), images.
+- **Stage 3, extension** (the last 8 bytes of the name, any case) against the family; blocked
+  extensions (.exe, .js, .iso, …); a trailing dot or space.
+- **Stage 4, inside ZIP-family files**, from the central directory in the last 4 KB: programs
+  inside, archives inside, macros (vbaProject.bin), Java archives, a .docx without `word/`, and
+  locked (password-protected) ZIPs.
+
+Only one bit per attachment is opened: remove it or not. The warn bit stays shared and goes to
+the add-in in the header. The rules are in `checks/checks_policy.py` (policy 1);
+`checks/checks_ref.py` applies them to plaintext and is the specification;
+`checks/smilies_checks.mpc` is the MP-SPDZ program, which must agree with it bit for bit.
+
 | Server | What it does |
 |---|---|
-| Entry relays (port 25) | Postfix accepts the chunk at once and hands it to **mpc-check**, an after-queue content filter (`content_filter=mpccheck:dummy`, a pipe transport). mpc-check removes any `X-MPC-Malware` the sender wrote, keeps the chunk in `/var/spool/mpc-check` until the other relay has the chunk with the same `X-MPC-ID` (up to 10 minutes), runs the job with it on port 2600, adds `X-MPC-Malware`, removes any attachment the job says to, and passes the chunk back to Postfix with `sendmail` (pickup has no content filter, so it isn't checked twice). Mail that isn't a chunk for its domain goes straight back. |
+| Entry relays (port 25) | Postfix accepts the chunk at once and hands it to **mpc-check**, an after-queue content filter (`content_filter=mpccheck:dummy`, a pipe transport). mpc-check removes any `X-MPC-Malware` the sender wrote and keeps the chunk in `/var/spool/mpc-check` until the other relay has the chunk with the same `X-MPC-ID` (up to 10 minutes). Relay A then sends "start" with the attachment numbers and sizes; relay B checks it holds the same, and both run their MP-SPDZ party on their shares (up to 5 minutes). A asks B to "confirm" they got the same removed list; then each adds `X-MPC-Malware`, removes the attachments to remove, and passes its chunk back to Postfix with `sendmail`. Mail that isn't a chunk for its domain goes straight back. |
 | Recipient's mail server | `X-MPC-Malware` is handled like `Authentication-Results`: on port 2525 (relays only) it keeps only its own domain's relays' headers; on port 25, and from its own users (port 587), it removes them all. |
-| Outlook add-in | Adds the two relays' shares (mod 2^61 - 1). Block: not rejoined, chunks moved to Junk Email with the category "MPC: failed malware checks". Warn or unchecked: rejoined with a banner and the category "MPC: malware check warning". Removed attachments are left out and named in the banner. Setting: `UseMalwareChecks`. |
+| Outlook add-in | Adds the two relays' shares (mod 2^61 - 1). Warn or unchecked: rejoined with a banner and the category "MPC: malware check warning". Removed attachments are left out and named in the banner. (Block, from stage 5 on: not rejoined, chunks to Junk Email.) Setting: `UseMalwareChecks`. |
 
 The header each relay adds (named after itself, like Authentication-Results):
 
 ```
-X-MPC-Malware: relay.provider-a.test; v=1; id=<X-MPC-ID>; checks=none; removed=; result=<block share>,<warn share>
+X-MPC-Malware: relay.provider-a.test; v=1; id=<X-MPC-ID>; checks=2,3,4; policy=1; removed=2; result=<block share>,<warn share>
 ```
 
-`checks=none` says the stub ran. `result` is this relay's share of two bits, block and warn: the
-two relays' shares add up (mod 2^61 - 1) to the verdict, which only the add-in learns.
-`result=unchecked` means the other relay's chunk didn't arrive in time.
+`result` is this relay's share of two bits, block and warn: the two relays' shares add up (mod
+2^61 - 1) to the verdict, which only the add-in learns. `removed` lists the attachments both
+relays took out. `result=unchecked` means the job didn't run: the other relay's chunk didn't arrive
+in time, the job failed or took too long, the relays disagreed, or the message wasn't split in two.
 
-**Test the add-in's actions.** The stub returns shares of `stub_verdict` in `/etc/mpc-check.conf`.
-On **both** of the recipient's entry relays (relay-a and relay-b for mail to bob), set the same
-value and restart:
+**How long it takes.** Each attachment costs the same, whatever its size: about 0.7 seconds and
+76 MB sent each way on a fast machine (about 145,000 small zero tests, mostly the ZIP name scan). On
+`t3.micro` relays, whose sustained network speed is low, expect roughly 10–20 seconds per
+attachment; the job limit is 300 seconds, so a message with many attachments may come out
+`unchecked` (raise `job_limit_seconds` in `/etc/mpc-check.conf` on both relays, or use a larger
+`instance_type`). The relays share one availability zone, so this traffic isn't billed.
 
-```bash
-sudo sed -i 's/^stub_verdict = .*/stub_verdict = block/' /etc/mpc-check.conf
-sudo systemctl restart mpc-check
-```
+**Installation.** The relays' scripts are too big for EC2 user data, so OpenTofu puts them in an
+S3 bucket (`mpc-lab-files-…`) that only this VPC can read, through an S3 gateway endpoint; each
+relay checks them against SHA-256 sums from the repository. Each relay downloads the MP-SPDZ
+0.4.4 release from GitHub (78 MB, checked against its SHA-256) into `/opt/mp-spdz`, and gets a
+TLS key for MP-SPDZ (`/var/lib/mpc-check/<domain>/Player-Data`) from OpenTofu. MP-SPDZ's release
+binaries need an x86-64 CPU with ADX (t3 has it); otherwise the relay falls back to the stub.
+Variables: `malware_engine` (`mpc`, or `stub`) and `encrypted_zip` (`warn`, or `remove` to remove
+every locked ZIP).
 
-| stub_verdict | What bob's add-in does |
-|---|---|
-| `pass` (default) | rejoins normally, no banner |
-| `warn` | rejoins with a warning banner and the category "MPC: malware check warning" |
-| `block` | doesn't rejoin; chunks to Junk Email, category "MPC: failed malware checks" |
-| `unchecked` | rejoins with a "not checked for malware" banner |
-| `remove:1` | rejoins without attachment 1, and says so in the banner (send a message with an attachment) |
+**Try it.** Send bob a message from alice with a few attachments, for example a PDF, a program
+renamed `invoice.pdf`, a ZIP with a `.exe` inside and an old `.doc`. Bob's add-in should rejoin it
+without the second and third, name them in the banner, and warn because of the `.doc`. The test
+files `checks/make_corpus.py DIR` writes are in the add-in's layout (name field + file), not
+ordinary files; `checks/checks_ref.py --raw NAME FILE` shows what an ordinary file would get.
+
+**The stub, to test the add-in's actions.** Set `engine = stub` in `/etc/mpc-check.conf` on
+**both** of the recipient's entry relays, then `stub_verdict` (pass, warn, block, unchecked,
+remove:N), and restart mpc-check (`sudo systemctl restart mpc-check`).
 
 **Partner down**: stop mpc-check on relay-b (`sudo systemctl stop mpc-check`) and send bob a
 message. Postfix still hands chunk 2 to relay-b's spool, but nobody answers relay-a on port 2600,
 so after 10 minutes relay-a passes chunk 1 on with `result=unchecked`. Start mpc-check on relay-b
-again: chunk 2, now older than 10 minutes, goes on unchecked too, and bob's add-in rejoins the
-message with the "not checked for malware" banner.
+again: chunk 2, now older than 10 minutes, goes on unchecked too.
 
 **On a relay**: `sudo -u mpccheck mpc-check status` lists the chunks waiting;
-`journalctl -u mpc-check` shows each verdict (`passed on after 0.4s: …`); `grep mpccheck
-/var/log/mail.log` shows Postfix handing chunks over.
+`journalctl -u mpc-check` shows each job (`MPC party 0 done in 4.1s, removed [2]`) and verdict
+(`passed on after 6.3s: …`); a failed job leaves MP-SPDZ's output in
+`/var/lib/mpc-check/jobs/<X-MPC-ID>/party.log`.
 
 **Tests without AWS** (from `lab/aws-opentofu`): `python3 -m unittest discover -s tests -v` runs
-two mpc-check daemons on 127.0.0.1 with a stand-in for sendmail.
+the reference checker on the test files, and two mpc-check daemons on 127.0.0.1 with a stand-in
+for sendmail and for MP-SPDZ. With MP-SPDZ unpacked somewhere (and `Scripts/setup-ssl.sh 2`
+run there, `semi-party.x` copied to its top directory, and the two files from `checks/` linked
+into `Programs/Source`), `MPSPDZ_DIR=<it> python3 -m unittest discover -s tests` also runs the
+real job, and `checks/run_local.py <it> --debug --random 40` compares every intermediate bit of
+the MPC program with the reference on the test files and 40 random ones.
 
 ## Troubleshooting
 
@@ -294,21 +325,24 @@ two mpc-check daemons on 127.0.0.1 with a stand-in for sendmail.
 | Outlook can't send: `553 5.7.1 The From: header must be your own address` | The account's From: address isn't its login@domain. Check the account's email address in Outlook |
 | The add-in says a message "failed the sender checks" | The reason is in its report and in `mpc.log`. A lab built before the sender checks doesn't add `Authentication-Results`: run `tofu apply`, or set `RequireSenderChecks=false` in the add-in's settings |
 | Chunks don't arrive, and `mpc-check status` on a relay lists them | The other relay's mpc-check isn't running or can't be reached on port 2600: `systemctl status mpc-check` and `journalctl -u mpc-check` on both. Chunks go on with `result=unchecked` after 10 minutes |
+| Every message comes out `result=unchecked` with `checks=none` quickly | The MPC job failed: `journalctl -u mpc-check` on relay-a says why; `/var/lib/mpc-check/jobs/*/party.log` has MP-SPDZ's output. `engine` in `/etc/mpc-check.conf` (bootstrap falls back to `stub` without MP-SPDZ); both relays need the same `encrypted_zip` |
+| A relay's setup stops at "could not fetch …/relay/…" | The S3 bucket or its gateway endpoint: `tofu apply` again; `curl -I` the URL from the relay |
 | Postfix on a relay logs `relay=mpccheck … status=deferred` | mpc-check couldn't take the chunk (its spool or config): `journalctl -u mpc-check`, `/etc/mpc-check.conf`. Postfix keeps the chunk and retries |
-| Every rejoined message has a "not checked for malware" banner | The relays don't add `X-MPC-Malware` yet (a lab built before phase 0): run `tofu apply`, or set `UseMalwareChecks=false` in the add-in's settings |
+| Every rejoined message has a "not checked for malware" banner | The relays don't add `X-MPC-Malware` (a lab built before the malware checks): run `tofu apply`, or set `UseMalwareChecks=false` in the add-in's settings |
 | `dkim=temperror` or `dkim=permerror (no key)` | The DKIM record: `tofu output -raw check_sender_records`, and `systemctl status systemd-resolved` on the relay |
 
 ## Cost and clean-up
 
 Six `t3.micro` servers with "standard" CPU credits, plus their public IPv4 addresses, cost
-roughly US$2.50–3 a day in Sydney while the lab exists, which the free-plan credits cover. Run
-`tofu destroy` to remove everything.
+roughly US$2.50–3 a day in Sydney while the lab exists, which the free-plan credits cover. The S3
+bucket with the relays' scripts costs next to nothing. Run `tofu destroy` to remove everything
+(the bucket too).
 
 ## Notes
 
-- The mail passwords and the DKIM private keys are in the OpenTofu state file and in the servers'
-  user data (gzip-compressed, since a script with a DKIM key is over the 16 KB EC2 allows). Treat
-  both as secrets; this lab is for testing only. To read the user data:
+- The mail passwords, the DKIM private keys and the relays' MP-SPDZ TLS keys are in the OpenTofu
+  state file and in the servers' user data (gzip-compressed, since a script with a DKIM key is
+  over the 16 KB EC2 allows). Treat both as secrets; this lab is for testing only. To read the user data:
   `aws ec2 describe-instance-attribute --instance-id <id> --attribute userData --query UserData.Value --output text`,
   then base64-decode and gunzip it.
 - These `.tf` files also work with Terraform 1.6 or later.
