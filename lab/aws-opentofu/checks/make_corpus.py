@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Test attachments for the stage 2-4 checks, with the verdict each should get (policy 1).
+"""Test attachments for the stage 2-4 checks, with the verdict each should get (policies 1 and 2).
 
     make_corpus.py DIR     writes DIR/<case>.att (plaintext [name field][file]) and DIR/expected.json
 

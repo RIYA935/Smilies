@@ -220,10 +220,10 @@ that don't add these results (and remove the category from chunks that already f
 
 **Malware checks.** After the sender checks, the add-in reads the verdict the recipient's
 MPC relays added to each chunk (see the lab's
-[Malware checks](../lab/aws-opentofu/README.md#malware-checks-stages-24)):
+[Malware checks](../lab/aws-opentofu/README.md#malware-checks-stages-25)):
 
 ```
-X-MPC-Malware: relay.provider-a.test; v=1; id=<X-MPC-ID>; checks=2,3,4; policy=1; removed=2; result=<block share>,<warn share>
+X-MPC-Malware: relay.provider-a.test; v=1; id=<X-MPC-ID>; checks=2,3,4,5; policy=2; removed=2; result=<block share>,<warn share>
 ```
 
 Only the header named after the relay in the chunk's `X-MPC-Via` counts. The add-in adds the two
@@ -235,7 +235,7 @@ relays' shares mod 2^61 - 1 to get two bits, block and warn, which neither relay
 | block, or a header that was tampered with (two from one relay, one for another X-MPC-ID, one that can't be read, shares that add up to neither 0 nor 1) | doesn't rejoin; the chunks get the category **"MPC: failed malware checks"** and are moved to Junk Email, and the report lists the message once |
 | warn | rejoins, with a banner at the top of the text and the category **"MPC: malware check warning"** |
 | unchecked (`result=unchecked`, or no header from the relay) | rejoins with a "not checked for malware" banner and the same category |
-| `removed=2` | rejoins without attachment 2 and says so in the banner; if only one relay removed it, it's left out too (one share can't rebuild it), with a warning |
+| `removed=2` | rejoins without attachment 2 and says so in the banner, with its file name ("Attachment 2 (invoice.pdf.exe) was removed by the malware checks."): the relays keep a share of the removed file's name field (256 bytes), which is enough to rebuild the name but not the file; if only one relay removed it, it's left out too (one share can't rebuild it), with a warning |
 | `outside=1` | a relay took a file out of its chunk that wasn't a share file (the sender's mail program put it there in the clear): rejoins with a warning that says so |
 
 A chunk that still holds a file other than share files (it didn't come through the relays) isn't
@@ -297,9 +297,11 @@ separately, with fresh randomness.
 distributed point function (`Dpf.cs`: the Boyle–Gilboa–Ishai construction, 256-bit inputs,
 outputs mod 2^61 − 1, AES-128 as the PRG) for the point "1 at the item's SHA-256, 0 everywhere
 else". Key 1 goes in share 1 and key 2 in share 2; with more servers, the other shares carry none.
-Each key alone looks random, so a relay learns nothing about the hash. Later stages let the relays
-evaluate their keys at every hash on a public list: the two sums are shares of "this file is on
-the list" (stage 5). A key is 4,381 bytes.
+Each key alone looks random, so a relay learns nothing about the hash. In stage 5 the recipient's
+two entry relays evaluate their keys at every hash on ClamAV's known-malware list (for files of
+the attachment's size): the two sums are shares of "this file is on the list", and an attachment
+on it is removed like one stages 2–4 remove (see the lab's
+[Malware checks](../lab/aws-opentofu/README.md#malware-checks-stages-25)). A key is 4,381 bytes.
 
 **The key check.** When rebuilding, the add-in evaluates both keys at the SHA-256 of what it
 rebuilt; they must give 1. Adding byte shares mod 256 always gives *some* bytes, so this is how it

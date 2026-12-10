@@ -7,6 +7,8 @@ The end-to-end test runs the real MP-SPDZ program; it needs MPSPDZ_DIR, an MP-SP
 directory with semi-party.x in it, Player-Data keys for P0 and P1 (Scripts/setup-ssl.sh 2) and
 checks/checks_policy.py + checks/smilies_checks.mpc in Programs/Source. Without it, it is skipped.
 """
+import email
+import email.policy
 import os
 import random
 import secrets
@@ -20,6 +22,9 @@ sys.path.insert(0, CHECKS)
 sys.path.insert(0, HERE)
 import checks_mpc  # noqa: E402
 import checks_ref  # noqa: E402
+import dpf  # noqa: E402
+import hashlib  # noqa: E402
+import hashlist  # noqa: E402
 import make_corpus  # noqa: E402
 import test_mpc_check as base  # noqa: E402
 from test_checks import chunk_with, share_file  # noqa: E402
@@ -39,14 +44,49 @@ def split(atts, seed=1):
     return a, b
 
 
-def chunks(atts, total=2):
-    """The two chunks (relay A's and relay B's) of a message with these plaintext attachments."""
+def chunks(atts, total=2, keys=False):
+    """The two chunks (relay A's and relay B's) of a message with these plaintext attachments;
+    keys: with DPF key pairs for the SHA-256 of each file, as the add-in sends them."""
     a, b = split(atts)
+    pairs = [dpf.generate(hashlib.sha256(att[256:]).digest()) if keys else (b"", b"") for att in atts]
 
-    def files(shares):
+    def files(shares, party):
         return [("smilies-body.bin", share_file(0, b"x", kind=1))] + \
-            [("smilies-att-%d.bin" % (i + 1), share_file(i + 1, s)) for i, s in enumerate(shares)]
-    return chunk_with(files(a), 1, total), chunk_with(files(b), 2, total)
+            [("smilies-att-%d.bin" % (i + 1), share_file(i + 1, s, key=pairs[i][party])) for i, s in enumerate(shares)]
+    return chunk_with(files(a, 0), 1, total), chunk_with(files(b, 1), 2, total)
+
+
+def make_list(out_dir, files, extra_lines=()):
+    """A hash list (hashlist.py index) holding the SHA-256 and size of these files."""
+    extra = os.path.join(out_dir, "extra.txt")
+    os.makedirs(out_dir, exist_ok=True)
+    with open(extra, "w") as f:
+        for data in files:
+            f.write("%s %d\n" % (hashlib.sha256(data).hexdigest(), len(data)))
+        for line in extra_lines:
+            f.write(line + "\n")
+    return hashlist.build(os.path.join(out_dir, "no-clamav"), extra, out_dir)
+
+
+def share_payload(out, number):
+    """The decoded share file smilies-att-<number>.bin in a chunk, or None."""
+    msg = email.message_from_bytes(out, policy=email.policy.compat32)
+    for part in msg.walk():
+        if (part.get_filename() or "") == "smilies-att-%d.bin" % number:
+            return part.get_payload(decode=True)
+    return None
+
+
+def assert_name_only(test, out_a, out_b, number, att):
+    """Both relays kept only a name-only share of a removed attachment, and the two rebuild its
+    name field exactly (the add-in names it in the banner from these)."""
+    shares = [share_payload(o, number) for o in (out_a, out_b)]
+    for s in shares:
+        test.assertIsNotNone(s, "the name-only share is kept")
+        test.assertEqual(len(s), 18 + 256 + 4, "header, the name field, an empty key")
+        test.assertEqual(int.from_bytes(s[10:18], "little"), 256)
+    field = bytes((x + y) % 256 for x, y in zip(shares[0][18:274], shares[1][18:274]))
+    test.assertEqual(field, att[:256], "the two name-field shares add up to the name field")
 
 
 def with_id(data):
@@ -56,17 +96,19 @@ def with_id(data):
 class FakeParty:
     """Stands in for checks_mpc.run_party: answers with the reference verdict, as random shares."""
 
-    def __init__(self, atts, fail_party=None, disagree=False):
-        self.removed, warn, _ = checks_ref.check_message(atts)
+    def __init__(self, atts, fail_party=None, disagree=False, listed=()):
+        self.removed, warn, _ = checks_ref.check_message(atts, listed_hashes=listed)
         self.r = (secrets.randbelow(mc.P), secrets.randbelow(mc.P))
         self.warn = warn
         self.fail_party = fail_party
         self.disagree = disagree
         self.calls = []
+        self.sums = {}
 
     def __call__(self, mpspdz, party, shares, hosts, workdir, timeout, strict_encrypted=False, binary=None,
-                 extra=(), rundir=None):
+                 extra=(), rundir=None, hash_sums_=None):
         self.calls.append((party, [n for n, _ in shares], hosts))
+        self.sums[party] = hash_sums_
         time.sleep(0.3)
         if party == self.fail_party:
             raise checks_mpc.JobError("fake failure")
@@ -77,22 +119,25 @@ class FakeParty:
             result = "%d,%d" % ((-self.r[0]) % mc.P, (self.warn - self.r[1]) % mc.P)
         else:
             result = "%d,%d" % self.r
-        return {"removed": removed, "result": result, "checks": checks_mpc.CHECKS, "seconds": 0.3}
+        return {"removed": removed, "result": result, "seconds": 0.3,
+                "checks": checks_mpc.CHECKS if hash_sums_ is None else checks_mpc.CHECKS_WITH_HASHES}
 
 
 class MpcRelays(base.TwoRelays):
     # The stub-engine tests of the base class don't apply here.
     locals().update({name: None for name in dir(base.TwoRelays) if name.startswith("test_")})
 
-    def write_config(self, role, stub="pass", wait=30, engine="mpc", encrypted_zip="warn"):
+    def write_config(self, role, stub="pass", wait=30, engine="mpc", encrypted_zip="warn", lists=None):
+        """lists: a directory of hash lists for this relay (default: none, so no stage 5)."""
         path = super().write_config(role, stub, wait)
         root = os.path.join(self.tmp.name, role)
         port = {"A": 14701, "B": 14702}
         with open(path) as f:
             text = f.read()
         text = text.replace("[mpc-check]\n", "[mpc-check]\nengine = %s\naddress = 127.0.0.1\nmpc_port = %d\n"
-                            "checks_lib = %s\nwork = %s/work\nmpspdz = %s\nencrypted_zip = %s\n"
-                            % (engine, port[role], CHECKS, root, MPSPDZ or "/nonexistent", encrypted_zip))
+                            "checks_lib = %s\nwork = %s/work\nmpspdz = %s\nencrypted_zip = %s\nhashlists = %s\n"
+                            % (engine, port[role], CHECKS, root, MPSPDZ or "/nonexistent", encrypted_zip,
+                               lists or os.path.join(root, "no-lists")))
         text += "peer_mpc_port = %d\n" % port["B" if role == "A" else "A"]
         with open(path, "w") as f:
             f.write(text)
@@ -104,10 +149,10 @@ class MpcRelays(base.TwoRelays):
                     os.symlink(os.path.join(MPSPDZ, sub), os.path.join(rundir, sub))
         return path
 
-    def run_message(self, atts, total=2, **kw):
-        a, b = chunks(atts, total)
-        self.start("A", **kw)
-        self.start("B", **kw)
+    def run_message(self, atts, total=2, keys=False, lists=(None, None), **kw):
+        a, b = chunks(atts, total, keys)
+        self.start("A", lists=lists[0], **kw)
+        self.start("B", lists=lists[1], **kw)
         self.enqueue("A", with_id(a))
         self.enqueue("B", with_id(b))
         (_, out_a), = self.outputs("A", 1, timeout=120)
@@ -131,12 +176,12 @@ class Protocol(MpcRelays):
         atts = [CORPUS["pdf"], CORPUS["exe_as_pdf"], CORPUS["doc"]]
         fake = checks_mpc.run_party = FakeParty(atts)
         (out_a, fa), (out_b, fb) = self.run_message(atts)
-        self.assertEqual((fa["checks"], fa["policy"], fa["removed"]), ("2,3,4", "1", "2"))
-        self.assertEqual((fb["checks"], fb["policy"], fb["removed"]), ("2,3,4", "1", "2"))
+        self.assertEqual((fa["checks"], fa["policy"], fa["removed"]), ("2,3,4", "2", "2"))
+        self.assertEqual((fb["checks"], fb["policy"], fb["removed"]), ("2,3,4", "2", "2"))
         self.assertEqual(self.shares_sum(fa, fb), [0, 1], "block 0, warn 1 (the .doc)")
         for out in (out_a, out_b):
-            self.assertNotIn(b"smilies-att-2.bin", out)
             self.assertIn(b"smilies-att-3.bin", out)
+        assert_name_only(self, out_a, out_b, 2, atts[1])
         self.assertEqual(sorted(c[0] for c in fake.calls), [0, 1])
         self.assertEqual(fake.calls[0][2], ["127.0.0.1:14701", "127.0.0.1:14702"], "A is party 0")
 
@@ -192,6 +237,30 @@ class Protocol(MpcRelays):
         self.assertEqual(fa["checks"], "2,3,4")
         self.assertNotEqual(fa["result"], "0,0")
 
+    def test_stage5_runs_with_a_common_hash_list(self):
+        atts = [CORPUS["pdf"], CORPUS["doc"]]
+        listed = [hashlib.sha256(atts[0][256:]).digest()]
+        lists = os.path.join(self.tmp.name, "lists")
+        make_list(lists, [atts[0][256:]])
+        fake = checks_mpc.run_party = FakeParty(atts, listed=listed)
+        (out_a, fa), (out_b, fb) = self.run_message(atts, keys=True, lists=(lists, lists))
+        self.assertEqual((fa["checks"], fa["removed"]), ("2,3,4,5", "1"))
+        self.assertEqual((fb["checks"], fb["removed"]), ("2,3,4,5", "1"))
+        sums = [(x + y) % mc.P for x, y in zip(fake.sums[0], fake.sums[1])]
+        self.assertEqual(sums, [1, 0], "the relays' DPF sums add up to 'on the list' for attachment 1 only")
+        self.assertNotIn(0, fake.sums[0][:1], "each relay's own sum looks random")
+        assert_name_only(self, out_a, out_b, 1, atts[0])
+
+    def test_stage5_is_left_out_without_a_common_list(self):
+        atts = [CORPUS["pdf"]]
+        la, lb = os.path.join(self.tmp.name, "la"), os.path.join(self.tmp.name, "lb")
+        make_list(la, [b"one"])
+        make_list(lb, [b"two"])
+        fake = checks_mpc.run_party = FakeParty(atts)
+        (_, fa), (_, fb) = self.run_message(atts, keys=True, lists=(la, lb))
+        self.assertEqual((fa["checks"], fb["checks"]), ("2,3,4", "2,3,4"))
+        self.assertEqual(fake.sums, {0: None, 1: None})
+
     def test_more_than_two_shares_is_unchecked(self):
         atts = [CORPUS["pdf"]]
         checks_mpc.run_party = FakeParty(atts)
@@ -206,6 +275,18 @@ class Protocol(MpcRelays):
 
 @unittest.skipUnless(MPSPDZ and os.path.exists(os.path.join(MPSPDZ, "semi-party.x")), "set MPSPDZ_DIR to run MP-SPDZ")
 class EndToEnd(MpcRelays):
+    def test_real_mpc_job_with_hash_list(self):
+        # A harmless PDF whose hash is on the list is removed; its twin with one byte changed is not.
+        listed = CORPUS["pdf"]
+        twin = listed[:-1] + bytes([listed[-1] ^ 1])
+        atts = [listed, twin, CORPUS["exe_as_pdf"]]
+        lists = os.path.join(self.tmp.name, "lists")
+        make_list(lists, [listed[256:]], ["%s *" % ("ab" * 32)])
+        (out_a, fa), (out_b, fb) = self.run_message(atts, keys=True, lists=(lists, lists))
+        self.assertEqual((fa["checks"], fa["removed"]), ("2,3,4,5", "1,3"))
+        self.assertEqual(fb["removed"], "1,3")
+        self.assertEqual(self.shares_sum(fa, fb), [0, 0])
+
     def test_real_mpc_job(self):
         cases = ["pdf", "exe_as_pdf", "docm", "zip_with_exe", "locked_zip_pdf"]
         atts = [CORPUS[c] for c in cases]
@@ -215,8 +296,7 @@ class EndToEnd(MpcRelays):
         self.assertEqual(fb["removed"], fa["removed"])
         self.assertEqual(self.shares_sum(fa, fb), [0, ref_warn])
         for n in ref_removed:
-            self.assertNotIn(b"smilies-att-%d.bin" % n, out_a)
-            self.assertNotIn(b"smilies-att-%d.bin" % n, out_b)
+            assert_name_only(self, out_a, out_b, n, atts[n - 1])
 
 
 if __name__ == "__main__":

@@ -318,6 +318,13 @@ namespace MpcOutlookAddIn
                         m => (IReadOnlyList<MailFile>)OutlookMpc.ReadAttachments(m, SharedMessage.IsShareFileName)))
                     .ToList();
                 rebuilt = SharedMessage.Combine(filesPerShare, verdict == null ? null : verdict.Removed);
+
+                // Now the names of removed attachments are known (from the name-only shares the
+                // relays keep): name them in the banner.
+                if (verdict != null && banner != null && rebuilt.RemovedAttachmentNames.Count > 0)
+                {
+                    banner = MalwareChecks.Banner(verdict, !addCategory, rebuilt.RemovedAttachmentNames);
+                }
             }
             else if (group.Scheme != null)
             {

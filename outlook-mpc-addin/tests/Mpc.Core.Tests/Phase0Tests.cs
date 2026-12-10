@@ -276,6 +276,44 @@ namespace Mpc.Core.Tests
 
             Assert.Equal(0, SharedMessage.Combine(shares).RemovedAttachmentNumbers.Count, "nothing removed");
         }
+
+        [Test]
+        public static void NamesRemovedAttachmentsFromNameOnlyShares()
+        {
+            var message = new SharedMessage("see attached", new[]
+            {
+                new MailFile("one.pdf", new byte[] { 1 }),
+                new MailFile("invoice.pdf.exe", new byte[] { 2, 2, 2, 2, 2 }),
+            });
+            var shares = Split(message, 9);
+
+            // What the relays do with a removed attachment: keep only the name field of its share
+            // (header with length 256, the first 256 share bytes, no DPF key).
+            Func<MailFile, MailFile> nameOnly = f =>
+            {
+                if (f.FileName != "smilies-att-2.bin") return f;
+                SharePayload p = SharePayload.Decode(f.Content);
+                return new MailFile(f.FileName, new SharePayload(ShareKind.Attachment, 2, p.Bytes.Take(256).ToArray()).Encode());
+            };
+            var cut = shares.Select(s => (IReadOnlyList<MailFile>)s.Select(nameOnly).ToList()).ToList();
+            SharedMessage back = SharedMessage.Combine(cut, new[] { 2 });
+            Assert.Sequence(new[] { "one.pdf" }, back.Attachments.Select(a => a.FileName), "the removed file isn't rebuilt");
+            Assert.Equal("invoice.pdf.exe", back.RemovedAttachmentNames[2], "its name is");
+
+            // Only one relay kept the name: no name.
+            var half = new[] { cut[0], shares[1].Where(f => f.FileName != "smilies-att-2.bin").ToList() };
+            Assert.False(SharedMessage.Combine(half, new[] { 2 }).RemovedAttachmentNames.ContainsKey(2), "one share can't give the name");
+
+            // The banner names it.
+            ulong r = 3UL, w = 4UL;
+            const string ra = "relay.provider-a.test", rb = "relay.provider-b.test";
+            MalwareVerdict v = MalwareVerdictTests.Evaluate(
+                MalwareVerdictTests.Chunk(1, ra, MalwareVerdictTests.Shares(ra, r, w, "removed=2; ")),
+                MalwareVerdictTests.Chunk(2, rb, MalwareVerdictTests.Shares(rb, PrimeField.P - r, PrimeField.P - w, "removed=2; ")));
+            string banner = MalwareChecks.Banner(v, false, back.RemovedAttachmentNames);
+            Assert.True(banner.Contains("[MPC] Attachment 2 (invoice.pdf.exe) was removed by the malware checks."), banner);
+            Assert.True(MalwareChecks.Banner(v).Contains("[MPC] Attachment 2 was removed"), "without names: the number only");
+        }
     }
 
     public static class MalwareHeaderTests
@@ -355,7 +393,7 @@ namespace Mpc.Core.Tests
         private const string Id = "6F1C2D3E-0000-4000-8000-000000000001";
         private const ulong P = PrimeField.P;
 
-        private static string Chunk(int index, string via, params string[] malware)
+        internal static string Chunk(int index, string via, params string[] malware)
         {
             var sb = new StringBuilder();
             sb.Append("X-MPC-Via: ").Append(via).Append("\r\n");
@@ -366,12 +404,12 @@ namespace Mpc.Core.Tests
             return sb.Append("\r\n").ToString();
         }
 
-        private static string Shares(string relay, ulong block, ulong warn, string extra = "")
+        internal static string Shares(string relay, ulong block, ulong warn, string extra = "")
         {
             return relay + "; v=1; id=" + Id + "; checks=none; " + extra + "result=" + block + "," + warn;
         }
 
-        private static MalwareVerdict Evaluate(string chunk1, string chunk2)
+        internal static MalwareVerdict Evaluate(string chunk1, string chunk2)
         {
             var group = MpcCoalescer.Group(new[]
             {

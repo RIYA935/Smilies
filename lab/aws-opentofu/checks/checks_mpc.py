@@ -1,9 +1,11 @@
-"""Malware checks, stages 2-4: the relay side of the MPC job (used by mpc-check, engine = mpc).
+"""Malware checks, stages 2-5: the relay side of the MPC job (used by mpc-check, engine = mpc).
 
-Each relay cuts the regions of checks_policy out of its own shares, writes them as MP-SPDZ input,
-and runs smilies_checks.mpc with the other relay: relay A (the domain's _mpc1 relay) is party 0,
-relay B is party 1. Both learn which attachments to remove; each keeps its own shares mod p of
-the block and warn bits for its X-MPC-Malware header. Standard library only.
+Each relay cuts the regions of checks_policy out of its own shares, evaluates its DPF key of
+each attachment at the known-malware hashes of that attachment's size (stage 5, dpf.py and
+hashlist.py), writes both as MP-SPDZ input, and runs smilies_checks.mpc with the other relay:
+relay A (the domain's _mpc1 relay) is party 0, relay B is party 1. Both learn which attachments
+to remove; each keeps its own shares mod p of the block and warn bits for its X-MPC-Malware
+header. Stage 5 needs the "cryptography" package (for AES); the rest is standard library.
 """
 import email
 import email.policy
@@ -18,6 +20,7 @@ import checks_policy as P
 
 PRIME = (1 << 61) - 1
 CHECKS = "2,3,4"
+CHECKS_WITH_HASHES = "2,3,4,5"
 PROGRAM = "smilies_checks"
 SHARE_MAGIC = b"SMLS"
 SHARE_HEADER = 18
@@ -36,6 +39,12 @@ class JobError(Exception):
 def attachment_shares(data):
     """[(number, share bytes)] of the attachment share files in a chunk, sorted by number.
     The share bytes are [name field][file], as checks_policy.regions expects."""
+    return [(n, share) for n, share, _ in attachment_files(data)]
+
+
+def attachment_files(data):
+    """[(number, share bytes, DPF key bytes or None)] of the attachment share files in a chunk,
+    sorted by number."""
     msg = email.message_from_bytes(data, policy=email.policy.compat32)
     found = {}
     for part in msg.walk():
@@ -56,8 +65,14 @@ def attachment_shares(data):
             raise JobError("attachment %d: share is %d bytes" % (number, len(share)))
         if number in found:
             raise JobError("attachment %d appears twice" % number)
-        found[number] = share
-    return sorted(found.items())
+        key = None
+        at = SHARE_HEADER + length
+        if len(payload) >= at + 4:
+            key_length = int.from_bytes(payload[at:at + 4], "little")
+            if key_length and len(payload) == at + 4 + key_length:
+                key = payload[at + 4:]
+        found[number] = (share, key)
+    return [(n, share, key) for n, (share, key) in sorted(found.items())]
 
 
 def summary(shares):
@@ -65,9 +80,32 @@ def summary(shares):
     return [[number, len(share)] for number, share in shares]
 
 
+def hash_sums(files, hash_list):
+    """Stage 5: this relay's share, mod p, of "attachment i is on the hash list", for each of
+    files = [(number, share, key)]: its DPF key evaluated at every listed hash of the file's size
+    (and of any size), added up. 0 for an attachment without a valid key: the recipient's add-in
+    refuses those anyway. hash_list None (the relays hold no common list) gives all zeros."""
+    if hash_list is None:
+        return [0] * len(files)
+    import dpf
+    evaluator = dpf.Dpf()
+    sums = []
+    for number, share, key in files:
+        try:
+            k = dpf.DpfKey(key) if key else None
+        except ValueError:
+            k = None
+        if k is None:
+            sums.append(0)
+            continue
+        candidates = hash_list.candidates(len(share) - P.NAME_FIELD)
+        sums.append(evaluator.sum_over(k, candidates) if candidates else 0)
+    return sums
+
+
 # --- Inputs and outputs -----------------------------------------------------------------------
 
-def write_inputs(path, party, shares, strict_encrypted=False, masks=None):
+def write_inputs(path, party, shares, strict_encrypted=False, masks=None, hash_sums_=None):
     """Writes the input file of one party (see the header of smilies_checks.mpc)."""
     regions = [P.regions(share) for _, share in shares]
     gap = bytes(P.GAP)
@@ -80,6 +118,7 @@ def write_inputs(path, party, shares, strict_encrypted=False, masks=None):
         lines.append("1" if strict_encrypted else "0")
     for buf in (head, tail, fixed):
         lines.append(" ".join(map(str, buf)))
+    lines.append(" ".join(str(v % PRIME) for v in (hash_sums_ or [0] * len(shares))))
     if party == 1:
         lines.append("%d %d" % masks)
     with open(path, "w") as f:
@@ -124,10 +163,11 @@ def compile_program(mpspdz, n, timeout=600, extra=()):
 
 
 def run_party(mpspdz, party, shares, hosts, workdir, timeout, strict_encrypted=False, binary=None, extra=(),
-              rundir=None):
+              rundir=None, hash_sums_=None):
     """Runs one party of the job. hosts: ["host:port" of party 0, "host:port" of party 1].
     mpspdz: the MP-SPDZ directory (compiler and Programs). rundir: where the party runs, with
     Programs (or a link to it) and Player-Data holding this pair's TLS keys; default mpspdz.
+    hash_sums_: this relay's stage 5 sums (hash_sums), or None to leave stage 5 out.
     Returns {"removed": attachment numbers, "result": "<block share>,<warn share>", "checks"}."""
     n = len(shares)
     if n == 0:
@@ -135,7 +175,7 @@ def run_party(mpspdz, party, shares, hosts, workdir, timeout, strict_encrypted=F
     os.makedirs(workdir, exist_ok=True)
     name = compile_program(mpspdz, n, extra=extra)
     masks = (secrets.randbelow(PRIME), secrets.randbelow(PRIME)) if party == 1 else None
-    write_inputs(os.path.join(workdir, "in-P%d-0" % party), party, shares, strict_encrypted, masks)
+    write_inputs(os.path.join(workdir, "in-P%d-0" % party), party, shares, strict_encrypted, masks, hash_sums_)
     with open(os.path.join(workdir, "hosts"), "w") as f:
         f.write("\n".join(hosts) + "\n")
     out = os.path.join(workdir, "out")
@@ -173,7 +213,8 @@ def run_party(mpspdz, party, shares, hosts, workdir, timeout, strict_encrypted=F
         raise JobError("party 0 got no shares")
     mine = shares_out if party == 0 else masks
     result = {"removed": [number for (number, _), bit in zip(shares, removed_bits) if bit],
-              "result": "%d,%d" % mine, "checks": CHECKS, "seconds": round(time.time() - started, 1)}
+              "result": "%d,%d" % mine, "checks": CHECKS if hash_sums_ is None else CHECKS_WITH_HASHES,
+              "seconds": round(time.time() - started, 1)}
     if extra:
         result["debug"] = [line.split(" ", 2)[1:] for line in text.splitlines() if line.startswith("debug ")]
     return result

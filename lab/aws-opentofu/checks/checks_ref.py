@@ -11,6 +11,7 @@ one of them. Usage, on plaintext attachments in the add-in's layout ([name field
 Standard library only.
 """
 import argparse
+import hashlib
 import json
 import os
 import sys
@@ -37,7 +38,7 @@ def name_field(name):
     return bytes(P.NAME_FIELD - 2 - len(raw)) + raw + len(raw).to_bytes(2, "little")
 
 
-def check_regions(size, head, tail, fixed, strict_encrypted=False):
+def check_regions(size, head, tail, fixed, strict_encrypted=False, listed=0):
     """All the bits for one attachment, as a dict; 'remove' and 'warn' are the results."""
     b = {}
     fx = lambda region, k: fixed[P.fixed_index(region, k)]  # noqa: E731
@@ -95,8 +96,11 @@ def check_regions(size, head, tail, fixed, strict_encrypted=False):
               "vba_bad": vba_bad, "vba_warn": vba_warn, "enc_remove": enc_remove, "enc_warn": enc_warn})
     b.update({"hit_" + k: v for k, v in hit.items()})
 
+    # Stage 5: the attachment's SHA-256 is on the known-malware list (worked out in plaintext
+    # by the caller; in MPC, from the relays' DPF sums).
+    b["listed"] = int(bool(listed))
     remove_sum = (b["exec"] + b["polyglot"] + b["zip_appended"] + b["blocked"] + b["mismatch"] + b["trailing"]
-                  + b["ZIP"] * zip_remove)
+                  + b["ZIP"] * zip_remove + b["listed"])
     warn_sum = (b["unknown_with_magic"] + b["macro_ext"] + sum(b[f] for f in P.WARN_FAMILIES)
                 + b["ZIP"] * zip_warn)
     b["remove"] = int(remove_sum != 0)
@@ -104,20 +108,23 @@ def check_regions(size, head, tail, fixed, strict_encrypted=False):
     return b
 
 
-def check_attachment(attachment, strict_encrypted=False):
-    return check_regions(*P.regions(attachment), strict_encrypted=strict_encrypted)
+def check_attachment(attachment, strict_encrypted=False, listed_hashes=()):
+    """listed_hashes: SHA-256 digests (bytes) of known malware, for stage 5."""
+    digest = hashlib.sha256(attachment[P.NAME_FIELD:]).digest()
+    return check_regions(*P.regions(attachment), strict_encrypted=strict_encrypted,
+                         listed=digest in set(listed_hashes))
 
 
-def check_message(attachments, strict_encrypted=False):
+def check_message(attachments, strict_encrypted=False, listed_hashes=()):
     """attachments: list of plaintext attachments ([name field][file]). Returns (remove list of
     1-based positions, message warn bit, per-attachment bits)."""
-    results = [check_attachment(a, strict_encrypted) for a in attachments]
+    results = [check_attachment(a, strict_encrypted, listed_hashes) for a in attachments]
     removed = [i + 1 for i, r in enumerate(results) if r["remove"]]
     warn = int(any(r["warn"] and not r["remove"] for r in results))
     return removed, warn, results
 
 
-REASONS = ["exec", "polyglot", "zip_appended", "blocked", "mismatch", "trailing", "unknown_with_magic",
+REASONS = ["listed", "exec", "polyglot", "zip_appended", "blocked", "mismatch", "trailing", "unknown_with_magic",
            "macro_ext", "office_missing", "vba_bad", "vba_warn", "enc_remove", "enc_warn"] + \
           ["hit_" + k for k in P.TAIL_PATTERNS] + list(P.WARN_FAMILIES)
 

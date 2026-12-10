@@ -222,7 +222,7 @@ with `554 5.7.1 … Listed on the MPC lab blocklist`, and bob gets a bounce for 
 `systemctl status opendkim opendmarc` shows the checkers, and on a mail server
 `systemctl status mpc-fromcheck` the From: check.
 
-## Malware checks (stages 2–4)
+## Malware checks (stages 2–5)
 
 A mail domain's two entry relays (relay-a and relay-b for mail to blue.mpc) each hold one share
 of every chunk, so they are the pair that checks the attachments together, in MPC, without either
@@ -246,9 +246,15 @@ What runs, for every attachment (the plan is in the strategy doc's "Stages 2–4
 - **Stage 4, inside ZIP-family files**, from the central directory in the last 4 KB: programs
   inside, archives inside, macros (vbaProject.bin), Java archives, a .docx without `word/`, and
   locked (password-protected) ZIPs.
+- **Stage 5, known malware**: is the file's SHA-256 on ClamAV's list of known-malware hashes? The
+  add-in puts a DPF key pair for the file's SHA-256 in shares 1 and 2. Each relay evaluates its key
+  at every listed hash for files of that size (the size is public), adds the results up, and puts
+  that sum into the MPC job; the two sums add up to 1 if the file is on the list and 0 if not, and
+  each one alone looks random. The job turns that into a remove bit with the other stages, so
+  the relays don't learn which stage, or whether stage 5, removed an attachment.
 
 Only one bit per attachment is opened: remove it or not. The warn bit stays shared and goes to
-the add-in in the header. The rules are in `checks/checks_policy.py` (policy 1);
+the add-in in the header. The rules are in `checks/checks_policy.py` (policy 2);
 `checks/checks_ref.py` applies them to plaintext and is the specification;
 `checks/smilies_checks.mpc` is the MP-SPDZ program, which must agree with it bit for bit.
 
@@ -256,12 +262,12 @@ the add-in in the header. The rules are in `checks/checks_policy.py` (policy 1);
 |---|---|
 | Entry relays (port 25) | Postfix accepts the chunk at once and hands it to **mpc-check**, an after-queue content filter (`content_filter=mpccheck:dummy`, a pipe transport). mpc-check removes any `X-MPC-Malware` the sender wrote and keeps the chunk in `/var/spool/mpc-check` until the other relay has the chunk with the same `X-MPC-ID` (up to 10 minutes). Relay A then sends "start" with the attachment numbers and sizes; relay B checks it holds the same, and both run their MP-SPDZ party on their shares (up to 5 minutes). A asks B to "confirm" they got the same removed list; then each adds `X-MPC-Malware`, removes the attachments to remove, and passes its chunk back to Postfix with `sendmail`. Mail that isn't a chunk for its domain goes straight back. |
 | Recipient's mail server | `X-MPC-Malware` is handled like `Authentication-Results`: on port 2525 (relays only) it keeps only its own domain's relays' headers; on port 25, and from its own users (port 587), it removes them all. |
-| Outlook add-in | Adds the two relays' shares (mod 2^61 - 1). Warn or unchecked: rejoined with a banner and the category "MPC: malware check warning". Removed attachments are left out and named in the banner. (Block, from stage 5 on: not rejoined, chunks to Junk Email.) Setting: `UseMalwareChecks`. |
+| Outlook add-in | Adds the two relays' shares (mod 2^61 - 1). Warn or unchecked: rejoined with a banner and the category "MPC: malware check warning". Removed attachments are left out and named in the banner, by number and file name ("Attachment 2 (invoice.pdf.exe) was removed …"): each relay keeps a share of just the removed file's name field, so the add-in can rebuild the name but not the file. (Block, which policy 2 doesn't use: not rejoined, chunks to Junk Email.) Setting: `UseMalwareChecks`. |
 
 The header each relay adds (named after itself, like Authentication-Results):
 
 ```
-X-MPC-Malware: relay.provider-a.test; v=1; id=<X-MPC-ID>; checks=2,3,4; policy=1; removed=2; result=<block share>,<warn share>
+X-MPC-Malware: relay.provider-a.test; v=1; id=<X-MPC-ID>; checks=2,3,4,5; policy=2; removed=2; result=<block share>,<warn share>
 ```
 
 `result` is this relay's share of two bits, block and warn: the two relays' shares add up (mod
@@ -270,6 +276,8 @@ relays took out. Each relay also takes out of its chunk anything that isn't a sh
 placeholder text (a file a broken or hostile sender put there in the clear, which would bypass
 the shares and the checks), and says so with `outside=<count>`; the add-in then warns. `result=unchecked` means the job didn't run: the other relay's chunk didn't arrive
 in time, the job failed or took too long, the relays disagreed, or the message wasn't split in two.
+`checks=2,3,4` (without 5) means the job ran without stage 5, because the two relays had no
+hash list in common (see below).
 
 **How long it takes.** Each attachment costs the same, whatever its size: about 0.7 seconds and
 76 MB sent each way on a fast machine (about 145,000 small zero tests, mostly the ZIP name scan). On
@@ -277,6 +285,21 @@ in time, the job failed or took too long, the relays disagreed, or the message w
 attachment; the job limit is 300 seconds, so a message with many attachments may come out
 `unchecked` (raise `job_limit_seconds` in `/etc/mpc-check.conf` on both relays, or use a larger
 `instance_type`). The relays share one availability zone, so this traffic isn't billed.
+Stage 5 adds little: a lookup takes about 0.2 s per 1,000 listed hashes of the file's size
+(per attachment, before the job), and the MPC part is about 120 multiplications per attachment.
+
+**The known-malware list (stage 5).** The relays install `clamav-freshclam`, which downloads
+ClamAV's signature databases into `/var/lib/clamav` and keeps them current. Every hour
+`mpc-hashlist.timer` runs `hashlist.py build`, which reads the file hash signatures (`.hsb`:
+`SHA256:size:name`) out of them, keeps the SHA-256 ones (ClamAV's MD5 and SHA-1 entries can't be
+used, the add-in's keys are for SHA-256) and writes an index sorted by size to
+`/var/lib/mpc-check/hashes/sha256-<id>.idx`, where the id is a hash of the entries. A new file
+is written only when the entries changed, and the last 6 are kept. Before a job, relay A sends
+the ids it has and relay B picks the newest one it also has; both look up in that one. If they
+have none in common (one relay updated and the other not yet, or `hashlist.py` hasn't run yet,
+about 10 minutes after boot), the job runs without stage 5 (`checks=2,3,4`) and the log says so.
+`sudo -u mpccheck python3 /usr/local/lib/mpc-check/hashlist.py stats` shows each list's size.
+Variable `known_malware` (`clamav`, or `off`).
 
 **Installation.** The relays' scripts are too big for EC2 user data, so OpenTofu puts them in an
 S3 bucket (`mpc-lab-files-…`) that only this VPC can read, through an S3 gateway endpoint; each
@@ -286,6 +309,15 @@ TLS key for MP-SPDZ (`/var/lib/mpc-check/<domain>/Player-Data`) from OpenTofu. M
 binaries need an x86-64 CPU with ADX (t3 has it); otherwise the relay falls back to the stub.
 Variables: `malware_engine` (`mpc`, or `stub`) and `encrypted_zip` (`warn`, or `remove` to remove
 every locked ZIP).
+
+**Try stage 5.** Real malware isn't needed: put a harmless file's hash on the list. In PowerShell,
+`(Get-FileHash .\test.txt).Hash` and `(Get-Item .\test.txt).Length`; add them to
+`terraform.tfvars` as `test_malware_hashes = ["<hash> <length>"]` and run `tofu apply` (this
+rebuilds the relays: their user data changes). Within the hour both relays' lists hold it
+(`hashlist.py stats` shows `extra-hashes.txt` with 1 entry; to rebuild at once,
+`sudo systemctl start mpc-hashlist` on each). Send bob `test.txt` with another file: the add-in
+rejoins the message without `test.txt` and names it in the banner, and the header says
+`checks=2,3,4,5`. Change one byte of the file and send it again: it goes through.
 
 **Try it.** Send bob a message from alice with a few attachments, for example a PDF, a program
 renamed `invoice.pdf`, a ZIP with a `.exe` inside and an old `.doc`. Bob's add-in should rejoin it
@@ -303,7 +335,8 @@ so after 10 minutes relay-a passes chunk 1 on with `result=unchecked`. Start mpc
 again: chunk 2, now older than 10 minutes, goes on unchecked too.
 
 **On a relay**: `sudo -u mpccheck mpc-check status` lists the chunks waiting;
-`journalctl -u mpc-check` shows each job (`MPC party 0 done in 4.1s, removed [2]`) and verdict
+`journalctl -u mpc-check` shows each job (`hash list <id> (<N> entries) looked up in 0.1s`,
+`MPC party 0 done in 4.1s, removed [2]`) and verdict
 (`passed on after 6.3s: …`); a failed job leaves MP-SPDZ's output in
 `/var/lib/mpc-check/jobs/<X-MPC-ID>/party.log`.
 
@@ -313,7 +346,10 @@ for sendmail and for MP-SPDZ. With MP-SPDZ unpacked somewhere (and `Scripts/setu
 run there, `semi-party.x` copied to its top directory, and the two files from `checks/` linked
 into `Programs/Source`), `MPSPDZ_DIR=<it> python3 -m unittest discover -s tests` also runs the
 real job, and `checks/run_local.py <it> --debug --random 40` compares every intermediate bit of
-the MPC program with the reference on the test files and 40 random ones.
+the MPC program with the reference on the test files and 40 random ones (add `--hashes` to put
+every third file on a hash list, as stage 5 would). Stage 5's tests need Python's
+`cryptography` package (`pip install cryptography`); they check the Python DPF against vectors
+made by the add-in's C# code (`tests/data/dpf_vectors.json`).
 
 ## Troubleshooting
 

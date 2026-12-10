@@ -1,4 +1,4 @@
-# Malware checks, stages 2-4, as an MP-SPDZ program for the two MPC relays (policy 1).
+# Malware checks, stages 2-5, as an MP-SPDZ program for the two MPC relays (policy 2).
 #
 # Compile (from the MP-SPDZ directory, with checks_policy.py in Programs/Source):
 #     ./compile.py -F 20 smilies_checks N          N = number of attachments
@@ -14,7 +14,8 @@
 #                 encrypted-ZIP policy (1 = remove every locked ZIP; public)
 #   both:         their share bytes (0-255) of the head region (N x (HEAD + GAP)), the tail region
 #                 (N x (TAIL + GAP)) and the fixed bytes (position-major: position k of
-#                 attachment s at k * N + s)
+#                 attachment s at k * N + s); then N values below p, their stage 5 sums (their
+#                 DPF key of each attachment evaluated at the listed hashes and added up)
 #   party 1 only: two random values below p, party 1's shares of the block and warn results
 # Outputs (-OF out writes them to out-P<party>-0):
 #   both:         "remove <list of N bits>"   (opened: which attachments to strip)
@@ -58,6 +59,7 @@ def rebuild(n):
 H = rebuild(N * RH)
 T = rebuild(N * RT)
 FX = rebuild(NF * N)
+hash_sum = sint.get_input_from(0, size=N) + sint.get_input_from(1, size=N)
 r_block = sint.get_input_from(1)
 r_warn = sint.get_input_from(1)
 
@@ -105,6 +107,21 @@ def fixed_bit(region, k, bit):
 
 def any_(vec, bits):
     return 1 - vec.equal(0, bits)
+
+
+def nonzero(x):
+    """x^(p-1): 1 if x is not 0, else 0 (Fermat), exact for any value in the field, so a sender's
+    key pair that isn't a proper point function can't push a garbage value into the comparisons
+    (the recipient's add-in rejects such keys anyway). 60 squarings and 59 multiplications."""
+    e = (1 << 61) - 2
+    result, base = None, x
+    while e:
+        if e & 1:
+            result = base if result is None else result * base
+        e >>= 1
+        if e:
+            base = base * base
+    return result
 
 
 # --- Stage 2: family ---------------------------------------------------------------------------
@@ -168,9 +185,14 @@ enc_warn = encrypted - enc_remove
 zip_remove = office_missing + vba_bad + hit["jar"] + hit["risky"] + enc_remove
 zip_warn = vba_warn + hit["nested"] + hit["ambiguous"] + enc_warn + (1 - cd_ok)
 
+# --- Stage 5: known malware ---------------------------------------------------------------------
+
+# The two relays' sums add up to 1 if the attachment's SHA-256 is on the list, else 0.
+listed = nonzero(hash_sum)
+
 # --- Verdicts ----------------------------------------------------------------------------------
 
-remove_sum = exec_ + polyglot + zip_appended + blocked + mismatch + trailing + fam["ZIP"] * zip_remove
+remove_sum = exec_ + polyglot + zip_appended + blocked + mismatch + trailing + fam["ZIP"] * zip_remove + listed
 warn_sum = unknown_with_magic + macro_ext + sum(fam[f] for f in P.WARN_FAMILIES) + fam["ZIP"] * zip_warn
 remove = any_(remove_sum, 6)
 warn_each = any_(warn_sum, 6)
@@ -183,7 +205,8 @@ if 'debug' in program.args:       # for tests only: opens every intermediate bit
     named.update(exec=exec_, polyglot=polyglot, zip_appended=zip_appended, blocked=blocked, mismatch=mismatch,
                  trailing=trailing, unknown_with_magic=unknown_with_magic, macro_ext=macro_ext, eocd_end=eocd_end,
                  cd_ok=cd_ok, encrypted=encrypted, office_missing=office_missing, vba_bad=vba_bad,
-                 vba_warn=vba_warn, enc_remove=enc_remove, enc_warn=enc_warn, remove=remove, warn=warn_each)
+                 vba_warn=vba_warn, enc_remove=enc_remove, enc_warn=enc_warn, remove=remove, warn=warn_each,
+                 listed=listed)
     named.update(('hit_' + k, v) for k, v in hit.items())
     for key in sorted(named):
         print_ln('debug %s %s', key, sint(0) + named[key] if isinstance(named[key], int) else named[key].reveal())

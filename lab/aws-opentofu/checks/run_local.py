@@ -1,13 +1,17 @@
 #!/usr/bin/env python3
 """Runs the MPC checks with both parties on this machine and compares them with checks_ref.
 
-    run_local.py MPSPDZ_DIR [--cases a,b,c] [--random K] [--binary PATH]
+    run_local.py MPSPDZ_DIR [--cases a,b,c] [--random K] [--binary PATH] [--hashes]
 
 MPSPDZ_DIR is an MP-SPDZ release directory with Player-Data certificates for P0 and P1
 (Scripts/setup-ssl.sh 2) and checks_policy.py + smilies_checks.mpc in Programs/Source. Each
 attachment is split into two random byte shares, as the add-in does; the reconstructed warn bit
-and the removed list must equal the reference's.
+and the removed list must equal the reference's. With --hashes, stage 5 runs too: every third
+attachment is put on a hash list, each gets a DPF key pair for its SHA-256 as the add-in makes
+them, and one more file is added whose sums don't add up to 0 or 1 (a sender's broken keys),
+which must count as listed.
 """
+import hashlib
 import argparse
 import os
 import random
@@ -52,7 +56,25 @@ def random_attachment(rng):
     return name, checks_ref.name_field(name) + data
 
 
-def run(mpspdz, attachments, binary=None, strict=False, debug=False):
+def stage5_sums(attachments):
+    """(listed SHA-256s, party 0's sums, party 1's sums), with real DPF keys (needs AES from
+    the cryptography package)."""
+    import dpf
+    d = dpf.Dpf()
+    listed = [hashlib.sha256(a[checks_ref.P.NAME_FIELD:]).digest() for a in attachments[::3]]
+    sums = ([], [])
+    for att in attachments:
+        content = att[checks_ref.P.NAME_FIELD:]
+        keys = [dpf.DpfKey(k) for k in dpf.generate(hashlib.sha256(content).digest())]
+        candidates = sorted(set(listed + [hashlib.sha256(b"decoy").digest()]))
+        for p in (0, 1):
+            sums[p].append(d.sum_over(keys[p], candidates))
+    sums[0][-1] = (sums[0][-1] + 4) % checks_mpc.PRIME   # broken keys: 0+... gives 4 or 5, not a bit
+    listed.append(hashlib.sha256(attachments[-1][checks_ref.P.NAME_FIELD:]).digest())
+    return listed, sums
+
+
+def run(mpspdz, attachments, binary=None, strict=False, debug=False, sums=None):
     rng = random.Random(7)
     a_side, b_side = [], []
     for number, att in enumerate(attachments, 1):
@@ -66,7 +88,8 @@ def run(mpspdz, attachments, binary=None, strict=False, debug=False):
     def party(p, shares):
         try:
             results[p] = checks_mpc.run_party(mpspdz, p, shares, hosts, os.path.join(work, "P%d" % p), 1800,
-                                              strict, binary, ("debug",) if debug else ())
+                                              strict, binary, ("debug",) if debug else (),
+                                              hash_sums_=sums[p] if sums else None)
         except Exception as e:  # noqa: BLE001
             errors.append((p, e))
 
@@ -95,6 +118,7 @@ def main():
     ap.add_argument("--binary")
     ap.add_argument("--strict", action="store_true")
     ap.add_argument("--debug", action="store_true", help="compare every intermediate bit, not only the results")
+    ap.add_argument("--hashes", action="store_true", help="run stage 5 too (known-malware list)")
     args = ap.parse_args()
     corpus = make_corpus.corpus()
     if args.cases:
@@ -107,8 +131,12 @@ def main():
         name, att = random_attachment(rng)
         labels.append("random%d:%s" % (i, name))
         atts.append(att)
-    removed, block, warn, secs = run(args.mpspdz, atts, args.binary, args.strict, args.debug)
-    ref_removed, ref_warn, ref_bits = checks_ref.check_message(atts, args.strict)
+    if args.hashes:
+        labels.append("broken-keys")
+        atts.append(checks_ref.name_field("broken.txt") + b"broken keys " + os.urandom(16))
+    listed, sums = stage5_sums(atts) if args.hashes else ((), None)
+    removed, block, warn, secs = run(args.mpspdz, atts, args.binary, args.strict, args.debug, sums)
+    ref_removed, ref_warn, ref_bits = checks_ref.check_message(atts, args.strict, listed)
     ok = removed == ref_removed and warn == ref_warn and block == 0
     if args.debug:
         compared = 0

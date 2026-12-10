@@ -88,3 +88,33 @@ variable "encrypted_zip" {
     error_message = "encrypted_zip must be \"warn\" or \"remove\"."
   }
 }
+
+variable "known_malware" {
+  description = <<-EOT
+    Malware checks, stage 5: "clamav" (default): the relays download ClamAV's signature databases
+    with freshclam and look each attachment's SHA-256 up in its file hash list, privately (DPF
+    keys from the add-in, combined with stages 2-4 in the MPC job). "off": no stage 5.
+  EOT
+  type        = string
+  default     = "clamav"
+
+  validation {
+    condition     = contains(["clamav", "off"], var.known_malware)
+    error_message = "known_malware must be \"clamav\" or \"off\"."
+  }
+}
+
+variable "test_malware_hashes" {
+  description = <<-EOT
+    Extra entries for the stage 5 list, to test it with harmless files: "<sha256> <size in bytes>"
+    (or "<sha256> *" for any size). Both relays of a pair get the same ones. PowerShell:
+    (Get-FileHash file).Hash and (Get-Item file).Length.
+  EOT
+  type        = list(string)
+  default     = []
+
+  validation {
+    condition     = alltrue([for h in var.test_malware_hashes : can(regex("^[0-9A-Fa-f]{64} +([0-9]+|\\*)$", trimspace(h)))])
+    error_message = "Each test_malware_hashes entry must be \"<64 hex digits> <size>\" or \"<64 hex digits> *\"."
+  }
+}

@@ -216,6 +216,8 @@ locals {
     "mpc-check.py"       = "templates/mpc-check.py"
     "checks_policy.py"   = "checks/checks_policy.py"
     "checks_mpc.py"      = "checks/checks_mpc.py"
+    "dpf.py"             = "checks/dpf.py"
+    "hashlist.py"        = "checks/hashlist.py"
     "smilies_checks.mpc" = "checks/smilies_checks.mpc"
   }
   # Without Windows line endings, whatever Git did on checkout: the files run on Linux.
@@ -590,6 +592,8 @@ resource "aws_instance" "lab" {
     relay_files     = each.value.role == "relay" ? local.relay_file_sums : ""
     mpc_engine      = var.malware_engine
     encrypted_zip   = var.encrypted_zip
+    known_malware   = var.known_malware
+    test_hashes     = join("\n", [for h in var.test_malware_hashes : lower(trimspace(h))])
     mpc_address     = local.private_ip[each.key]
     mpc_party       = contains(keys(local.mpc_party), each.key) ? tostring(local.mpc_party[each.key]) : ""
     mpc_key         = contains(keys(local.mpc_party), each.key) ? trimspace(tls_private_key.mpc[each.key].private_key_pem) : ""

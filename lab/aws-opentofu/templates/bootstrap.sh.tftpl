@@ -18,7 +18,7 @@
 #             2525. Sender checks, on port 25 only: refuses clients on the lab
 #             blocklist, removes any Authentication-Results the sender wrote, checks SPF, DKIM
 #             and DMARC, and records the results in Authentication-Results (it tags; it doesn't
-#             reject). Malware checks (stages 2-4), on port 25 only: mpc-check, an after-queue
+#             reject). Malware checks (stages 2-5), on port 25 only: mpc-check, an after-queue
 #             content filter, runs the MPC job with the domain's other entry relay (mpc-check on
 #             port 2600, MP-SPDZ on 2601) and adds X-MPC-Malware to each chunk.
 set -euo pipefail
@@ -41,6 +41,7 @@ RELAY_FILES_URL='${relay_files_url}'
 RELAY_FILES='${relay_files}'
 MPC_ENGINE='${mpc_engine}'
 MPC_PARTY='${mpc_party}'
+KNOWN_MALWARE='${known_malware}'
 MPSPDZ=/opt/mp-spdz
 
 export DEBIAN_FRONTEND=noninteractive
@@ -66,6 +67,9 @@ if [ "$ROLE" = "mailhost" ]; then
 fi
 if [ "$RUN_LAB_DNS" = "yes" ]; then
   PACKAGES="$PACKAGES dnsmasq"
+fi
+if [ "$ROLE" = "relay" ] && [ "$KNOWN_MALWARE" = clamav ]; then
+  PACKAGES="$PACKAGES clamav-freshclam python3-cryptography"
 fi
 
 APT="apt-get -o DPkg::Lock::Timeout=600 -y -q"
@@ -208,7 +212,7 @@ EOF
     "non_smtpd_milters=" \
     "milter_default_action=tempfail"
 
-  # --- Malware checks (stages 2-4) ------------------------------------------------------------
+  # --- Malware checks (stages 2-5) ------------------------------------------------------------
   # Mail arriving on port 25 goes through mpc-check, an after-queue content filter (the way
   # amavisd-new runs antivirus): Postfix accepts the chunk at once and hands it over. mpc-check
   # removes any X-MPC-Malware the sender wrote, waits (up to 10 minutes) until the domain's other
@@ -299,14 +303,50 @@ CERT
     printf 'address = %s\nmpc_port = 2601\n' '${mpc_address}'
     printf '; locked ZIPs: warn (remove if they hold an archive) | remove; the same on both relays\n'
     printf 'encrypted_zip = %s\n' '${encrypted_zip}'
+    printf '; stage 5: known-malware lists (mpc-hashlist builds them hourly from ClamAV) | off\n'
+    if [ "$KNOWN_MALWARE" = clamav ]; then echo 'hashlists = /var/lib/mpc-check/hashes'; else echo 'hashlists = off'; fi
     echo "$CHECK_PAIRS" | while read -r d peer addr role; do
       [ -n "$d" ] || continue
       printf '\n[domain %s]\npeer = %s\npeer_address = %s\npeer_port = 2600\nrole = %s\n' "$d" "$peer" "$addr" "$role"
     done
   } > /etc/mpc-check.conf
+  # Stage 5: ClamAV's databases (freshclam keeps them current in /var/lib/clamav), turned into
+  # a SHA-256 list by file size every hour. A new list is written only when the hashes changed;
+  # the last 6 are kept, and the two relays use the newest one they both have.
+  if [ "$KNOWN_MALWARE" = clamav ]; then
+    install -d -m 0755 /etc/mpc-check
+    cat > /etc/mpc-check/extra-hashes.txt <<'HASHES'
+# Test entries from test_malware_hashes in OpenTofu: "<sha256> <size>" or "<sha256> *"
+${test_hashes}
+HASHES
+    cat > /etc/systemd/system/mpc-hashlist.service <<'UNIT'
+[Unit]
+Description=MPC lab: known-malware SHA-256 list for stage 5 (from ClamAV)
+After=clamav-freshclam.service
+
+[Service]
+Type=oneshot
+User=mpccheck
+Group=mpccheck
+ExecStart=/usr/bin/python3 /usr/local/lib/mpc-check/hashlist.py build --keep 6
+UNIT
+    cat > /etc/systemd/system/mpc-hashlist.timer <<'UNIT'
+[Unit]
+Description=MPC lab: rebuild the stage 5 list every hour
+
+[Timer]
+OnBootSec=10min
+OnActiveSec=10min
+OnCalendar=hourly
+Persistent=true
+
+[Install]
+WantedBy=timers.target
+UNIT
+  fi
   cat > /etc/systemd/system/mpc-check.service <<'UNIT'
 [Unit]
-Description=MPC lab: malware checks (stages 2-4) with the peer relay
+Description=MPC lab: malware checks (stages 2-5) with the peer relay
 After=network-online.target
 Wants=network-online.target
 
@@ -549,6 +589,11 @@ if [ "$ROLE" = "relay" ]; then
   systemctl daemon-reload
   systemctl enable mpc-check
   systemctl restart mpc-check
+  if [ "$KNOWN_MALWARE" = clamav ]; then
+    systemctl enable clamav-freshclam
+    systemctl restart clamav-freshclam
+    systemctl enable --now mpc-hashlist.timer
+  fi
 fi
 systemctl enable postfix
 systemctl restart postfix

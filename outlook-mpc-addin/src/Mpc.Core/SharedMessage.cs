@@ -107,6 +107,13 @@ namespace Mpc.Core
         /// </summary>
         public IReadOnlyList<int> RemovedAttachmentNumbers { get; private set; } = new int[0];
 
+        /// <summary>
+        /// Names of removed attachments, by number, where both shares still carry the name field:
+        /// the relays keep a name-only share (the first 256 share bytes) of what they remove, so
+        /// the banner can name it. Not covered by the DPF check, so only for display.
+        /// </summary>
+        public IReadOnlyDictionary<int, string> RemovedAttachmentNames { get; private set; } = new Dictionary<int, string>();
+
         /// <summary>Size of the fixed name field in front of each attachment (format v2).</summary>
         public const int NameFieldLength = 256;
 
@@ -205,9 +212,11 @@ namespace Mpc.Core
 
             // For each share: attachment number (0 = body) -> payload.
             var decoded = new List<Dictionary<int, SharePayload>>();
+            var removedShares = new List<Dictionary<int, SharePayload>>();
             for (int s = 0; s < filesPerShare.Count; s++)
             {
                 var byNumber = new Dictionary<int, SharePayload>();
+                var removedHere = new Dictionary<int, SharePayload>();
                 foreach (MailFile file in filesPerShare[s] ?? new MailFile[0])
                 {
                     if (!IsShareFileName(file.FileName)) continue;
@@ -222,7 +231,11 @@ namespace Mpc.Core
                         throw new FormatException("Share " + (s + 1) + ", file " + file.FileName + ": " + ex.Message, ex);
                     }
 
-                    if (removedSet.Contains(payload.AttachmentNumber)) continue;
+                    if (removedSet.Contains(payload.AttachmentNumber))
+                    {
+                        removedHere[payload.AttachmentNumber] = payload;
+                        continue;
+                    }
                     if (byNumber.ContainsKey(payload.AttachmentNumber))
                     {
                         throw new FormatException("Share " + (s + 1) + " holds two shares of " + Describe(payload.AttachmentNumber) + ".");
@@ -232,6 +245,7 @@ namespace Mpc.Core
 
                 if (!byNumber.ContainsKey(0)) throw new FormatException("Share " + (s + 1) + " has no share of the body (" + BodyShareFileName + ").");
                 decoded.Add(byNumber);
+                removedShares.Add(removedHere);
             }
 
             List<int> numbers = decoded[0].Keys.OrderBy(n => n).ToList();
@@ -290,6 +304,9 @@ namespace Mpc.Core
             return new SharedMessage(body, attachments)
             {
                 RemovedAttachmentNumbers = removedSet.OrderBy(n => n).ToList(),
+                RemovedAttachmentNames = version == SharePayload.FormatVersion
+                    ? RemovedNames(removedShares, removedSet)
+                    : new Dictionary<int, string>(),
             };
         }
 
@@ -455,6 +472,34 @@ namespace Mpc.Core
             }
 
             return new MailFile(name, content);
+        }
+
+        /// <summary>
+        /// Rebuilds the names of removed attachments from the first 256 bytes of every share
+        /// (the name-only shares the relays keep). A name that can't be rebuilt is left out.
+        /// </summary>
+        private static Dictionary<int, string> RemovedNames(List<Dictionary<int, SharePayload>> removedShares, HashSet<int> removed)
+        {
+            var names = new Dictionary<int, string>();
+            foreach (int number in removed)
+            {
+                if (removedShares.Any(r => !r.ContainsKey(number) || r[number].Version != SharePayload.FormatVersion ||
+                                           r[number].Bytes.Length < NameFieldLength))
+                {
+                    continue;
+                }
+                byte[] field = AdditiveSharing.ReconstructBytes(
+                    removedShares.Select(r => r[number].Bytes.Take(NameFieldLength).ToArray()).ToList());
+                try
+                {
+                    names[number] = DecodeAttachment(field, number).FileName;
+                }
+                catch (FormatException)
+                {
+                    // Not a valid name field (shares that don't belong together): leave it unnamed.
+                }
+            }
+            return names;
         }
 
         /// <summary>Format v1: [2-byte name length][name][content].</summary>

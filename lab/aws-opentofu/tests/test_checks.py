@@ -18,9 +18,9 @@ import checks_ref  # noqa: E402
 import make_corpus  # noqa: E402
 
 
-def share_file(number, share, kind=2):
+def share_file(number, share, kind=2, key=b""):
     return (b"SMLS" + bytes([2, kind, 2, 0]) + number.to_bytes(2, "little") + len(share).to_bytes(8, "little")
-            + share + (0).to_bytes(4, "little"))
+            + share + len(key).to_bytes(4, "little") + key)
 
 
 def chunk_with(files, index=1, total=2):
@@ -107,12 +107,13 @@ class RelayHelpers(unittest.TestCase):
                 checks_mpc.attachment_shares(chunk_with([("smilies-att-1.bin", bad)]))
 
     def test_inputs_have_the_layout_the_program_reads(self):
+        P_MOD = checks_mpc.PRIME
         shares = [(1, checks_ref.name_field("a.txt") + b"abc"), (2, checks_ref.name_field("b.bin") + bytes(20))]
         n = len(shares)
         import tempfile
         with tempfile.TemporaryDirectory() as d:
             checks_mpc.write_inputs(os.path.join(d, "p0"), 0, shares, True)
-            checks_mpc.write_inputs(os.path.join(d, "p1"), 1, shares, False, masks=(5, 6))
+            checks_mpc.write_inputs(os.path.join(d, "p1"), 1, shares, False, masks=(5, 6), hash_sums_=[7, P_MOD - 1])
             lines0 = open(os.path.join(d, "p0")).read().splitlines()
             lines1 = open(os.path.join(d, "p1")).read().splitlines()
         self.assertEqual(lines0[0], "0 1", "LNK allowed only for files of 8 bytes or more")
@@ -123,16 +124,18 @@ class RelayHelpers(unittest.TestCase):
         self.assertEqual(len(fixed), n * len(P.FIXED))
         self.assertEqual(head[:3], [97, 98, 99])
         self.assertEqual(fixed[P.fixed_index("name", 253) * n:][:2], [ord("t"), ord("n")], "position-major")
-        self.assertEqual(lines1[3], "5 6", "party 1's masks come last")
+        self.assertEqual(lines0[5], "0 0", "no stage 5 sums: zeros")
+        self.assertEqual(lines1[3], "7 %d" % (P_MOD - 1), "then the stage 5 sums")
+        self.assertEqual(lines1[4], "5 6", "party 1's masks come last")
         self.assertEqual(lines1[:3], lines0[2:5], "both parties write the same layout")
 
     def test_parse_output(self):
-        removed, shares = checks_mpc.parse_output("policy 1\nremove [0, 1]\nshares -5 7\n", 2)
+        removed, shares = checks_mpc.parse_output("policy 2\nremove [0, 1]\nshares -5 7\n", 2)
         self.assertEqual(removed, [0, 1])
         self.assertEqual(shares, (checks_mpc.PRIME - 5, 7))
-        self.assertEqual(checks_mpc.parse_output("policy 1\nremove 1\n", 1), ([1], None))
+        self.assertEqual(checks_mpc.parse_output("policy 2\nremove 1\n", 1), ([1], None))
         with self.assertRaises(checks_mpc.JobError):
-            checks_mpc.parse_output("policy 2\nremove 1\n", 1)
+            checks_mpc.parse_output("policy 1\nremove 1\n", 1)
         with self.assertRaises(checks_mpc.JobError):
             checks_mpc.parse_output("remove [0]\n", 2)
 
