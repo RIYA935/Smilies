@@ -28,10 +28,17 @@ namespace Mpc.Core.Tests
             Assert.Equal((byte)2, body.Version, "version 2");
             Assert.Equal(5L, body.DataLength, "body: one byte per byte");
             Assert.Equal(256L + Content.Length, att.DataLength, "name field + file");
-            Assert.Equal(18 + 256 + Content.Length + 4 + DpfKey.EncodedLength, shares[0][1].Content.Length,
-                "share file is header + one byte per byte + key length + DPF key");
-            Assert.Equal(DpfKey.EncodedLength, att.DpfKey.Length, "share 1 carries a key");
-            Assert.Equal(1, DpfKey.Decode(SharePayload.Decode(shares[1][1].Content).DpfKey).Party, "share 2 carries the other key");
+            Assert.Equal(18 + 256 + Content.Length + 4 + 4381 + 2205, shares[0][1].Content.Length,
+                "share file is header + one byte per byte + key length + SHA-256 key + MD5 key");
+            Assert.Equal(2, att.DpfKeys.Count, "an attachment's share carries two keys");
+            Assert.Equal(4381, att.DpfKeys[0].Length, "first for the SHA-256");
+            Assert.Equal(2205, att.DpfKeys[1].Length, "then for the MD5");
+            Assert.Equal(128, DpfKey.Decode(att.DpfKeys[1]).DomainBits, "MD5 key is over 128 bits");
+            Assert.Equal(1, body.DpfKeys.Count, "the body's share carries one, for its SHA-256");
+            Assert.Equal(18 + 5 + 4 + 4381, shares[0][0].Content.Length, "body share file size");
+            SharePayload att2 = SharePayload.Decode(shares[1][1].Content);
+            Assert.Equal(1, DpfKey.Decode(att2.DpfKeys[0]).Party, "share 2 carries the other SHA-256 key");
+            Assert.Equal(1, DpfKey.Decode(att2.DpfKeys[1]).Party, "and the other MD5 key");
 
             byte[] raw = shares[0][1].Content;
             Assert.Sequence(new byte[] { 2, 2, 2, 0 }, raw.Skip(4).Take(4), "version, kind, ring Z_256, form");
@@ -160,10 +167,15 @@ namespace Mpc.Core.Tests
             Assert.Throws<ShareCheckException>(() => SharedMessage.Combine(mixed), "shares of different messages");
         }
 
-        private static MailFile WithKey(MailFile file, byte[] key)
+        private static MailFile WithKeys(MailFile file, params byte[][] keys)
         {
             SharePayload p = SharePayload.Decode(file.Content);
-            return new MailFile(file.FileName, new SharePayload(p.Kind, p.AttachmentNumber, p.Bytes, key).Encode());
+            return new MailFile(file.FileName, new SharePayload(p.Kind, p.AttachmentNumber, p.Bytes, keys).Encode());
+        }
+
+        private static IReadOnlyList<byte[]> KeysOf(MailFile file)
+        {
+            return SharePayload.Decode(file.Content).DpfKeys;
         }
 
         [Test]
@@ -172,28 +184,44 @@ namespace Mpc.Core.Tests
             var message = new SharedMessage("hello", new[] { new MailFile("a.pdf", Content) });
             var shares = Split(message, 7);
 
+            Func<IReadOnlyList<MailFile>, IReadOnlyList<MailFile>, IReadOnlyList<IReadOnlyList<MailFile>>> pair = (a, b) => new[] { a, b };
+            Assert.Sequence(Content, SharedMessage.Combine(shares).Attachments[0].Content, "untouched shares rebuild");
+
             // A relay drops its key.
-            var noKey = new[] { shares[0], (IReadOnlyList<MailFile>)new[] { WithKey(shares[1][0], null), shares[1][1] } };
+            var noKey = pair(shares[0], new[] { WithKeys(shares[1][0]), shares[1][1] });
             Assert.Throws<ShareCheckException>(() => SharedMessage.Combine(noKey), "missing key");
 
-            // The sender puts keys for other content (say, a harmless file's hash) next to the real shares.
-            byte[] fake = new byte[32];
-            new SeededRng(8).GetBytes(fake);
-            DpfKey[] wrong;
-            using (var dpf = new Dpf()) wrong = dpf.Generate(fake, 1, new SeededRng(9));
-            var lying = new[]
+            // The sender leaves out the MD5 keys (so the MD5 lookup can't find the file).
+            var noMd5 = pair(new[] { shares[0][0], WithKeys(shares[0][1], KeysOf(shares[0][1])[0]) },
+                             new[] { shares[1][0], WithKeys(shares[1][1], KeysOf(shares[1][1])[0]) });
+            Assert.Throws<ShareCheckException>(() => SharedMessage.Combine(noMd5), "MD5 keys left out");
+
+            // The sender puts keys for other content (say, a harmless file's hash) next to the real shares:
+            // wrong SHA-256 keys with the right MD5 keys, and the other way round.
+            DpfKey[] wrongSha, wrongMd5;
+            using (var dpf = new Dpf())
             {
-                (IReadOnlyList<MailFile>)new[] { shares[0][0], WithKey(shares[0][1], wrong[0].Encode()) },
-                (IReadOnlyList<MailFile>)new[] { shares[1][0], WithKey(shares[1][1], wrong[1].Encode()) },
-            };
-            Assert.Throws<ShareCheckException>(() => SharedMessage.Combine(lying), "keys for other content");
+                wrongSha = dpf.Generate(DpfTests.Random32(8), 1, new SeededRng(9));
+                wrongMd5 = dpf.Generate(DpfTests.Random32(10).Take(16).ToArray(), 1, new SeededRng(11));
+            }
+            var lyingSha = pair(new[] { shares[0][0], WithKeys(shares[0][1], wrongSha[0].Encode(), KeysOf(shares[0][1])[1]) },
+                                new[] { shares[1][0], WithKeys(shares[1][1], wrongSha[1].Encode(), KeysOf(shares[1][1])[1]) });
+            Assert.Throws<ShareCheckException>(() => SharedMessage.Combine(lyingSha), "SHA-256 keys for other content");
+            var lyingMd5 = pair(new[] { shares[0][0], WithKeys(shares[0][1], KeysOf(shares[0][1])[0], wrongMd5[0].Encode()) },
+                                new[] { shares[1][0], WithKeys(shares[1][1], KeysOf(shares[1][1])[0], wrongMd5[1].Encode()) });
+            Assert.Throws<ShareCheckException>(() => SharedMessage.Combine(lyingMd5), "MD5 keys for other content");
+
+            // The two keys swapped round (MD5 first).
+            var swapped = pair(new[] { shares[0][0], WithKeys(shares[0][1], KeysOf(shares[0][1]).Reverse().ToArray()) },
+                               new[] { shares[1][0], WithKeys(shares[1][1], KeysOf(shares[1][1]).Reverse().ToArray()) });
+            Assert.Throws<ShareCheckException>(() => SharedMessage.Combine(swapped), "keys in the wrong order");
 
             // Both keys of the same party.
-            var sameParty = new[] { shares[0], (IReadOnlyList<MailFile>)new[] { WithKey(shares[1][0], SharePayload.Decode(shares[0][0].Content).DpfKey), shares[1][1] } };
+            var sameParty = pair(shares[0], new[] { WithKeys(shares[1][0], KeysOf(shares[0][0]).ToArray()), shares[1][1] });
             Assert.Throws<ShareCheckException>(() => SharedMessage.Combine(sameParty), "two keys of party 0");
 
             // A key that isn't one.
-            var junk = new[] { shares[0], (IReadOnlyList<MailFile>)new[] { WithKey(shares[1][0], new byte[] { 1, 2, 3 }), shares[1][1] } };
+            var junk = pair(shares[0], new[] { WithKeys(shares[1][0], new byte[] { 1, 2, 3 }), shares[1][1] });
             Assert.Throws<ShareCheckException>(() => SharedMessage.Combine(junk), "unreadable key");
         }
 
@@ -203,13 +231,13 @@ namespace Mpc.Core.Tests
             var message = new SharedMessage("three servers", new[] { new MailFile("a.bin", Content) });
 
             var one = Split1(message, 1);
-            Assert.Null(SharePayload.Decode(one[0][0].Content).DpfKey, "one server: no keys");
+            Assert.Equal(0, SharePayload.Decode(one[0][0].Content).DpfKeys.Count, "one server: no keys");
             Assert.Equal("three servers", SharedMessage.Combine(one).Body, "one server rebuilds");
 
             var three = message.Split(3, new SeededRng(10));
-            Assert.True(SharePayload.Decode(three[0][1].Content).DpfKey != null, "server 1 has a key");
-            Assert.True(SharePayload.Decode(three[1][1].Content).DpfKey != null, "server 2 has a key");
-            Assert.Null(SharePayload.Decode(three[2][1].Content).DpfKey, "server 3 has none");
+            Assert.Equal(2, SharePayload.Decode(three[0][1].Content).DpfKeys.Count, "server 1 has the keys");
+            Assert.Equal(2, SharePayload.Decode(three[1][1].Content).DpfKeys.Count, "server 2 has the keys");
+            Assert.Equal(0, SharePayload.Decode(three[2][1].Content).DpfKeys.Count, "server 3 has none");
             Assert.Sequence(Content, SharedMessage.Combine(three).Attachments[0].Content, "three servers rebuild");
 
             // A change to the share without a key is caught too: the check is on the rebuilt content.
@@ -588,7 +616,7 @@ namespace Mpc.Core.Tests
 
     public static class DpfTests
     {
-        private static byte[] Random32(int seed)
+        internal static byte[] Random32(int seed)
         {
             var x = new byte[32];
             new SeededRng(seed).GetBytes(x);
@@ -607,19 +635,22 @@ namespace Mpc.Core.Tests
         {
             using (var dpf = new Dpf())
             {
-                for (int trial = 0; trial < 3; trial++)
+                for (int trial = 0; trial < 6; trial++)
                 {
-                    byte[] alpha = Random32(100 + trial);
-                    ulong beta = trial == 0 ? 1UL : PrimeField.P - 5 - (ulong)trial;
+                    int length = trial < 3 ? 32 : 16; // SHA-256 and MD5 sized inputs
+                    byte[] alpha = Random32(100 + trial).Take(length).ToArray();
+                    ulong beta = trial % 3 == 0 ? 1UL : PrimeField.P - 5 - (ulong)trial;
                     DpfKey[] k = dpf.Generate(alpha, beta, new SeededRng(200 + trial));
+                    Assert.Equal(8 * length, k[0].DomainBits, "input size from alpha");
                     Assert.Equal(beta, dpf.EvaluatePair(k[0], k[1], alpha), "beta at alpha");
-                    foreach (int bit in new[] { 0, 1, 7, 8, 128, 254, 255 })
+                    foreach (int bit in new[] { 0, 1, 7, 8, 64, 126, 127, 128, 254, 255 }.Where(b => b < 8 * length))
                     {
                         Assert.Equal(0UL, dpf.EvaluatePair(k[0], k[1], FlipBit(alpha, bit)), "0 one bit away (bit " + bit + ")");
                     }
                     for (int r = 0; r < 20; r++)
                     {
-                        Assert.Equal(0UL, dpf.EvaluatePair(k[0], k[1], Random32(300 + 20 * trial + r)), "0 at a random point");
+                        byte[] x = Random32(300 + 20 * trial + r).Take(length).ToArray();
+                        Assert.Equal(0UL, dpf.EvaluatePair(k[0], k[1], x), "0 at a random point");
                     }
                 }
             }
@@ -655,24 +686,38 @@ namespace Mpc.Core.Tests
                 Assert.Throws<FormatException>(() => DpfKey.Decode(e0.Take(100).ToArray()), "too short");
                 Assert.Throws<FormatException>(() => DpfKey.Decode(with(0, 2)), "unknown version");
                 Assert.Throws<FormatException>(() => DpfKey.Decode(with(1, 2)), "party 2");
-                Assert.Throws<FormatException>(() => DpfKey.Decode(with(2, 128)), "128-bit domain");
+                Assert.Throws<FormatException>(() => DpfKey.Decode(with(2, 128)), "says 128 bits but is a 256-bit key's length");
+                Assert.Throws<FormatException>(() => DpfKey.Decode(with(2, 64)), "unsupported domain size");
                 Assert.Throws<FormatException>(() => DpfKey.Decode(with(4, 2)), "unknown PRG");
                 Assert.Throws<FormatException>(() => DpfKey.Decode(with(5 + 16 + 16, 4)), "bad correction bits");
                 byte[] big = (byte[])e0.Clone();
                 for (int i = big.Length - 8; i < big.Length; i++) big[i] = 0xFF;
                 Assert.Throws<FormatException>(() => DpfKey.Decode(big), "output correction not below p");
+
+                byte[] md5 = Random32(502).Take(16).ToArray();
+                DpfKey[] m = dpf.Generate(md5, 1, new SeededRng(503));
+                byte[] m0 = m[0].Encode();
+                Assert.Equal(2205, m0.Length, "2205 bytes for a 128-bit point");
+                Assert.Sequence(new byte[] { 1, 0, 128, 0, 1 }, m0.Take(5), "version, party 0, 128 bits, AES PRG");
+                Assert.Equal(2205, DpfKey.LengthAt(m0, 0), "length from the header");
+                Assert.Equal(1UL, dpf.EvaluatePair(DpfKey.Decode(m0), DpfKey.Decode(m[1].Encode()), md5), "decoded MD5 keys work");
             }
         }
 
         [Test]
-        public static void InputsAre32Bytes()
+        public static void InputsAre32Or16Bytes()
         {
             using (var dpf = new Dpf())
             {
                 Assert.Throws<ArgumentException>(() => dpf.Generate(new byte[31], 1, new SeededRng(1)), "31 bytes");
+                Assert.Throws<ArgumentException>(() => dpf.Generate(new byte[20], 1, new SeededRng(1)), "20 bytes (a SHA-1)");
                 DpfKey[] k = dpf.Generate(new byte[32], 1, new SeededRng(2));
                 Assert.Throws<ArgumentException>(() => dpf.Evaluate(k[0], new byte[33]), "33 bytes");
+                Assert.Throws<ArgumentException>(() => dpf.Evaluate(k[0], new byte[16]), "16 bytes for a 256-bit key");
                 Assert.Equal(1UL, dpf.EvaluatePair(k[0], k[1], new byte[32]), "all-zero point works");
+                DpfKey[] m = dpf.Generate(new byte[16], 1, new SeededRng(3));
+                Assert.Throws<ArgumentException>(() => dpf.Evaluate(m[0], new byte[32]), "32 bytes for a 128-bit key");
+                Assert.Equal(1UL, dpf.EvaluatePair(m[0], m[1], new byte[16]), "all-zero MD5 point works");
             }
         }
     }

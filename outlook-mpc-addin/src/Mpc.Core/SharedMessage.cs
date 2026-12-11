@@ -311,54 +311,77 @@ namespace Mpc.Core
         }
 
         /// <summary>
-        /// Shares <paramref name="data"/> and, with two or more shares, puts a DPF key pair for the
-        /// SHA-256 of <paramref name="hashed"/> (the body text or the file content) in shares 1 and 2.
+        /// Shares <paramref name="data"/> and, with two or more shares, puts DPF key pairs in shares 1
+        /// and 2: for the SHA-256 of <paramref name="hashed"/> (the body text or the file content),
+        /// and for an attachment also for its MD5 (the hashes stage 5 looks up).
         /// </summary>
         private static void AddShares(List<MailFile>[] perServer, ShareKind kind, int number, string fileName, byte[] data,
             byte[] hashed, Dpf dpf, RandomNumberGenerator rng)
         {
             byte[][] shares = AdditiveSharing.SplitBytes(data, perServer.Length, rng);
-            DpfKey[] keys = perServer.Length >= 2 ? dpf.Generate(Sha256(hashed), 1, rng) : null;
+            var pairs = new List<DpfKey[]>();
+            if (perServer.Length >= 2)
+            {
+                pairs.Add(dpf.Generate(Sha256(hashed), 1, rng));
+                if (kind == ShareKind.Attachment) pairs.Add(dpf.Generate(Md5(hashed), 1, rng));
+            }
             for (int i = 0; i < perServer.Length; i++)
             {
-                byte[] key = keys != null && i < 2 ? keys[i].Encode() : null;
-                perServer[i].Add(new MailFile(fileName, new SharePayload(kind, number, shares[i], key).Encode()));
+                IEnumerable<byte[]> keys = i < 2 ? pairs.Select(p => p[i].Encode()).ToList() : null;
+                perServer[i].Add(new MailFile(fileName, new SharePayload(kind, number, shares[i], keys).Encode()));
             }
         }
 
         /// <summary>
-        /// With two or more shares: exactly one DPF key of each party, and together they give 1 at
-        /// the SHA-256 of <paramref name="content"/>. Throws <see cref="ShareCheckException"/> otherwise.
+        /// With two or more shares: shares 1 and 2 each carry one DPF key per hash, in order (the
+        /// SHA-256, and for an attachment the MD5), one of party 0 and one of party 1, and each pair
+        /// gives 1 at that hash of <paramref name="content"/>; the other shares carry none. Throws
+        /// <see cref="ShareCheckException"/> otherwise.
         /// </summary>
         private static void CheckKeys(List<Dictionary<int, SharePayload>> decoded, int number, byte[] content, Dpf dpf)
         {
             if (decoded.Count < 2) return; // one share is the data itself: nothing to check against
 
-            var keys = new List<DpfKey>();
-            foreach (Dictionary<int, SharePayload> share in decoded)
+            var hashes = new List<byte[]> { Sha256(content) };
+            if (number > 0) hashes.Add(Md5(content));
+
+            var perShare = new List<DpfKey[]>();
+            for (int s = 0; s < decoded.Count; s++)
             {
-                byte[] raw = share[number].DpfKey;
-                if (raw == null) continue;
+                IReadOnlyList<byte[]> raw = decoded[s][number].DpfKeys;
+                if (s >= 2)
+                {
+                    if (raw.Count > 0) throw new ShareCheckException("Share " + (s + 1) + " of " + Describe(number) + " carries lookup keys; only shares 1 and 2 should.");
+                    continue;
+                }
+                if (raw.Count != hashes.Count)
+                {
+                    throw new ShareCheckException("Share " + (s + 1) + " of " + Describe(number) + " carries " + raw.Count +
+                        " lookup key(s); it should carry " + hashes.Count + ".");
+                }
                 try
                 {
-                    keys.Add(DpfKey.Decode(raw));
+                    perShare.Add(raw.Select(DpfKey.Decode).ToArray());
                 }
                 catch (FormatException ex)
                 {
-                    throw new ShareCheckException("The lookup key with " + Describe(number) + " can't be read: " + ex.Message, ex);
+                    throw new ShareCheckException("A lookup key with " + Describe(number) + " can't be read: " + ex.Message, ex);
                 }
             }
 
-            DpfKey k0 = keys.FirstOrDefault(k => k.Party == 0);
-            DpfKey k1 = keys.FirstOrDefault(k => k.Party == 1);
-            if (keys.Count != 2 || k0 == null || k1 == null)
+            for (int h = 0; h < hashes.Count; h++)
             {
-                throw new ShareCheckException("The shares of " + Describe(number) + " don't carry one lookup key of each kind (" + keys.Count + " key(s) found).");
-            }
-            if (dpf.EvaluatePair(k0, k1, Sha256(content)) != 1)
-            {
-                throw new ShareCheckException("The lookup keys don't match the rebuilt " + Describe(number) +
-                    ": its shares were changed or don't belong together, or the sender's keys are for other content.");
+                DpfKey k0 = perShare[0][h], k1 = perShare[1][h];
+                string what = h == 0 ? "SHA-256" : "MD5";
+                if (k0.Party != 0 || k1.Party != 1 || k0.InputLength != hashes[h].Length || k1.InputLength != hashes[h].Length)
+                {
+                    throw new ShareCheckException("The " + what + " lookup keys of " + Describe(number) + " aren't a pair of the right kind.");
+                }
+                if (dpf.EvaluatePair(k0, k1, hashes[h]) != 1)
+                {
+                    throw new ShareCheckException("The " + what + " lookup keys don't match the rebuilt " + Describe(number) +
+                        ": its shares were changed or don't belong together, or the sender's keys are for other content.");
+                }
             }
         }
 
@@ -374,6 +397,11 @@ namespace Mpc.Core
         private static byte[] Sha256(byte[] data)
         {
             using (SHA256 sha = SHA256.Create()) return sha.ComputeHash(data);
+        }
+
+        private static byte[] Md5(byte[] data)
+        {
+            using (MD5 md5 = MD5.Create()) return md5.ComputeHash(data);
         }
 
         private static byte[] CombineOne(List<Dictionary<int, SharePayload>> decoded, int number)

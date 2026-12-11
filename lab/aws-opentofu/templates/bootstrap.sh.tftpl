@@ -311,17 +311,17 @@ CERT
     done
   } > /etc/mpc-check.conf
   # Stage 5: ClamAV's databases (freshclam keeps them current in /var/lib/clamav), turned into
-  # a SHA-256 list by file size every hour. A new list is written only when the hashes changed;
+  # a list of MD5 and SHA-256 hashes by file size every hour. A new list is written only when the hashes changed;
   # the last 6 are kept, and the two relays use the newest one they both have.
   if [ "$KNOWN_MALWARE" = clamav ]; then
     install -d -m 0755 /etc/mpc-check
     cat > /etc/mpc-check/extra-hashes.txt <<'HASHES'
-# Test entries from test_malware_hashes in OpenTofu: "<sha256> <size>" or "<sha256> *"
+# Test entries from test_malware_hashes in OpenTofu: "<sha256 or md5> <size>" or "<sha256 or md5> *"
 ${test_hashes}
 HASHES
     cat > /etc/systemd/system/mpc-hashlist.service <<'UNIT'
 [Unit]
-Description=MPC lab: known-malware SHA-256 list for stage 5 (from ClamAV)
+Description=MPC lab: known-malware hash list for stage 5 (from ClamAV)
 After=clamav-freshclam.service
 
 [Service]
@@ -590,6 +590,13 @@ if [ "$ROLE" = "relay" ]; then
   systemctl enable mpc-check
   systemctl restart mpc-check
   if [ "$KNOWN_MALWARE" = clamav ]; then
+    # freshclam loads each new database into ClamAV's engine to test it, which needs more
+    # memory than a t3.micro has (it gets killed). Only the hash lists are read here, so skip it.
+    if grep -q '^TestDatabases' /etc/clamav/freshclam.conf; then
+      sed -i 's/^TestDatabases.*/TestDatabases no/' /etc/clamav/freshclam.conf
+    else
+      echo 'TestDatabases no' >> /etc/clamav/freshclam.conf
+    fi
     systemctl enable clamav-freshclam
     systemctl restart clamav-freshclam
     systemctl enable --now mpc-hashlist.timer

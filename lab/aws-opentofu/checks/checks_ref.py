@@ -109,10 +109,11 @@ def check_regions(size, head, tail, fixed, strict_encrypted=False, listed=0):
 
 
 def check_attachment(attachment, strict_encrypted=False, listed_hashes=()):
-    """listed_hashes: SHA-256 digests (bytes) of known malware, for stage 5."""
-    digest = hashlib.sha256(attachment[P.NAME_FIELD:]).digest()
-    return check_regions(*P.regions(attachment), strict_encrypted=strict_encrypted,
-                         listed=digest in set(listed_hashes))
+    """listed_hashes: SHA-256 and MD5 digests (bytes) of known malware, for stage 5."""
+    content = attachment[P.NAME_FIELD:]
+    listed = set(listed_hashes)
+    hit = hashlib.sha256(content).digest() in listed or hashlib.md5(content).digest() in listed
+    return check_regions(*P.regions(attachment), strict_encrypted=strict_encrypted, listed=hit)
 
 
 def check_message(attachments, strict_encrypted=False, listed_hashes=()):

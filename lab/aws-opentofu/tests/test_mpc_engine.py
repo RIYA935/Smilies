@@ -46,9 +46,14 @@ def split(atts, seed=1):
 
 def chunks(atts, total=2, keys=False):
     """The two chunks (relay A's and relay B's) of a message with these plaintext attachments;
-    keys: with DPF key pairs for the SHA-256 of each file, as the add-in sends them."""
+    keys: with DPF key pairs for the SHA-256 and the MD5 of each file, as the add-in sends them."""
     a, b = split(atts)
-    pairs = [dpf.generate(hashlib.sha256(att[256:]).digest()) if keys else (b"", b"") for att in atts]
+
+    def key_areas(content):
+        sha = dpf.generate(hashlib.sha256(content).digest())
+        md5 = dpf.generate(hashlib.md5(content).digest())
+        return sha[0] + md5[0], sha[1] + md5[1]
+    pairs = [key_areas(att[256:]) if keys else (b"", b"") for att in atts]
 
     def files(shares, party):
         return [("smilies-body.bin", share_file(0, b"x", kind=1))] + \
@@ -56,13 +61,16 @@ def chunks(atts, total=2, keys=False):
     return chunk_with(files(a, 0), 1, total), chunk_with(files(b, 1), 2, total)
 
 
-def make_list(out_dir, files, extra_lines=()):
-    """A hash list (hashlist.py index) holding the SHA-256 and size of these files."""
+def make_list(out_dir, files, extra_lines=(), md5_files=()):
+    """A hash list (hashlist.py index) holding the SHA-256 and size of files, and the MD5 and
+    size of md5_files."""
     extra = os.path.join(out_dir, "extra.txt")
     os.makedirs(out_dir, exist_ok=True)
     with open(extra, "w") as f:
         for data in files:
             f.write("%s %d\n" % (hashlib.sha256(data).hexdigest(), len(data)))
+        for data in md5_files:
+            f.write("%s %d\n" % (hashlib.md5(data).hexdigest(), len(data)))
         for line in extra_lines:
             f.write(line + "\n")
     return hashlist.build(os.path.join(out_dir, "no-clamav"), extra, out_dir)
@@ -238,18 +246,21 @@ class Protocol(MpcRelays):
         self.assertNotEqual(fa["result"], "0,0")
 
     def test_stage5_runs_with_a_common_hash_list(self):
-        atts = [CORPUS["pdf"], CORPUS["doc"]]
-        listed = [hashlib.sha256(atts[0][256:]).digest()]
+        # Attachment 1 is listed by SHA-256, 2 by MD5, 3 by both, 4 not at all.
+        atts = [CORPUS["pdf"], CORPUS["docx"], CORPUS["txt"], CORPUS["doc"]]
+        body = [a[256:] for a in atts]
+        listed = [hashlib.sha256(body[0]).digest(), hashlib.md5(body[1]).digest(),
+                  hashlib.sha256(body[2]).digest(), hashlib.md5(body[2]).digest()]
         lists = os.path.join(self.tmp.name, "lists")
-        make_list(lists, [atts[0][256:]])
+        make_list(lists, [body[0], body[2]], md5_files=[body[1], body[2]])
         fake = checks_mpc.run_party = FakeParty(atts, listed=listed)
         (out_a, fa), (out_b, fb) = self.run_message(atts, keys=True, lists=(lists, lists))
-        self.assertEqual((fa["checks"], fa["removed"]), ("2,3,4,5", "1"))
-        self.assertEqual((fb["checks"], fb["removed"]), ("2,3,4,5", "1"))
+        self.assertEqual((fa["checks"], fa["removed"]), ("2,3,4,5", "1,2,3"))
+        self.assertEqual((fb["checks"], fb["removed"]), ("2,3,4,5", "1,2,3"))
         sums = [(x + y) % mc.P for x, y in zip(fake.sums[0], fake.sums[1])]
-        self.assertEqual(sums, [1, 0], "the relays' DPF sums add up to 'on the list' for attachment 1 only")
-        self.assertNotIn(0, fake.sums[0][:1], "each relay's own sum looks random")
-        assert_name_only(self, out_a, out_b, 1, atts[0])
+        self.assertEqual(sums, [1, 1, 2, 0], "the relays' DPF sums count the listed hashes of each attachment")
+        self.assertNotIn(0, fake.sums[0][:3], "each relay's own sum looks random")
+        assert_name_only(self, out_a, out_b, 2, atts[1])
 
     def test_stage5_is_left_out_without_a_common_list(self):
         atts = [CORPUS["pdf"]]
@@ -276,15 +287,16 @@ class Protocol(MpcRelays):
 @unittest.skipUnless(MPSPDZ and os.path.exists(os.path.join(MPSPDZ, "semi-party.x")), "set MPSPDZ_DIR to run MP-SPDZ")
 class EndToEnd(MpcRelays):
     def test_real_mpc_job_with_hash_list(self):
-        # A harmless PDF whose hash is on the list is removed; its twin with one byte changed is not.
+        # A harmless PDF whose MD5 is on the list is removed, and so is a DOCX listed by SHA-256;
+        # the PDF's twin with one byte changed is not.
         listed = CORPUS["pdf"]
         twin = listed[:-1] + bytes([listed[-1] ^ 1])
-        atts = [listed, twin, CORPUS["exe_as_pdf"]]
+        atts = [listed, twin, CORPUS["exe_as_pdf"], CORPUS["docx"]]
         lists = os.path.join(self.tmp.name, "lists")
-        make_list(lists, [listed[256:]], ["%s *" % ("ab" * 32)])
+        make_list(lists, [CORPUS["docx"][256:]], ["%s *" % ("ab" * 32), "%s *" % ("cd" * 16)], md5_files=[listed[256:]])
         (out_a, fa), (out_b, fb) = self.run_message(atts, keys=True, lists=(lists, lists))
-        self.assertEqual((fa["checks"], fa["removed"]), ("2,3,4,5", "1,3"))
-        self.assertEqual(fb["removed"], "1,3")
+        self.assertEqual((fa["checks"], fa["removed"]), ("2,3,4,5", "1,3,4"))
+        self.assertEqual(fb["removed"], "1,3,4")
         self.assertEqual(self.shares_sum(fa, fb), [0, 0])
 
     def test_real_mpc_job(self):

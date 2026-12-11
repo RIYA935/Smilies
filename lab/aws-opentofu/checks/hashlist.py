@@ -1,21 +1,24 @@
 #!/usr/bin/env python3
-"""Malware checks, stage 5: the list of known-malware SHA-256 hashes on the relays.
+"""Malware checks, stage 5: the list of known-malware file hashes on the relays.
 
     hashlist.py build [--clamav DIR] [--extra FILE] [--out DIR] [--keep N]
     hashlist.py stats [--out DIR]
 
 build reads ClamAV's databases (the .cvd and .cld files freshclam keeps in /var/lib/clamav):
-every file hash signature (.hsb) whose hash is a SHA-256, with its file size. ClamAV writes
-these as "HashString:FileSize:MalwareName[:FunctionalityLevel]"; FileSize "*" matches any size.
-MD5 and SHA-1 lines are skipped (the add-in's keys are for SHA-256), and so are the "potentially
-unwanted" lists (.hsu), which ClamAV itself leaves off by default.
-FILE adds your own entries, one per line: "<sha256> <size>" or "<sha256> *" (for testing: the
-hash of a harmless file). The result is an index sorted by size, named after a hash of its
-contents (its id), so that two relays can tell whether they hold the same list; the newest
-N versions are kept, since both relays of a pair must evaluate against the same one.
+every whole-file hash signature (.hdb and .hsb) that is an MD5 or a SHA-256, with its file size.
+ClamAV writes these as "HashString:FileSize:MalwareName[:FunctionalityLevel]"; FileSize "*"
+matches any size. Almost all of ClamAV's are MD5 (about 540,000 against a few hundred SHA-256),
+which is why the add-in sends keys for both. SHA-1 lines are skipped (there are only a handful),
+and so are the "potentially unwanted" lists (.hdu, .hsu), which ClamAV itself leaves off by
+default. FILE adds your own entries, one per line: "<hash> <size>" or "<hash> *", where the
+hash is a SHA-256 or an MD5 (for testing: a harmless file's). The result is an index sorted by
+size, named after a hash of its contents (its id), so that two relays can tell whether they hold
+the same list; the newest N versions are kept, since both relays of a pair must evaluate against
+the same one.
 
 The relays look up only entries of the attachment's size (which is public) and those of any
-size, and evaluate their DPF key at those hashes (dpf.py). Standard library only.
+size, and evaluate their DPF keys at those hashes: the SHA-256 key at the SHA-256 entries, the
+MD5 key at the MD5 ones (dpf.py). Standard library only.
 """
 import argparse
 import glob
@@ -28,10 +31,13 @@ import sys
 import tarfile
 import time
 
-ANY_SIZE = (1 << 64) - 1          # FileSize "*"
-RECORD = struct.Struct("<Q32s")   # size, SHA-256
-HASH_FILES = (".hsb",)
+ANY_SIZE = (1 << 64) - 1            # FileSize "*"
+SHA256, MD5 = 0, 1                  # record kinds
+DIGEST = {64: SHA256, 32: MD5}      # hex length -> kind
+RECORD = struct.Struct("<QB32s")    # size, kind, hash (an MD5 padded with zeros to 32 bytes)
+HASH_FILES = (".hdb", ".hsb")
 DEFAULT_OUT = "/var/lib/mpc-check/hashes"
+PREFIX = "hashes-"
 
 
 def read_cvd(path):
@@ -50,25 +56,34 @@ def read_cvd(path):
     return out
 
 
-def parse_hash_lines(text, source):
-    """(size, sha256 bytes) for each SHA-256 line; other hashes (MD5, SHA-1) are skipped."""
-    entries, skipped = [], 0
+def _entry(hex_hash, size_field):
+    kind = DIGEST.get(len(hex_hash))
+    if kind is None:
+        return None
+    digest = bytes.fromhex(hex_hash)
+    size = ANY_SIZE if size_field == "*" else int(size_field)
+    return size, kind, digest.ljust(32, b"\0")
+
+
+def parse_hash_lines(text, source=None):
+    """(entries, counts): (size, kind, padded hash) for each MD5 or SHA-256 line, and how many
+    of each there were, plus "other" (SHA-1, unreadable)."""
+    entries, counts = [], {"sha256": 0, "md5": 0, "other": 0}
     for line in text.decode("utf-8", "replace").splitlines():
         line = line.strip()
         if not line or line.startswith("#"):
             continue
         fields = line.split(":")
-        if len(fields) < 3 or len(fields[0]) != 64:
-            skipped += 1
-            continue
         try:
-            digest = bytes.fromhex(fields[0])
-            size = ANY_SIZE if fields[1] == "*" else int(fields[1])
+            e = _entry(fields[0], fields[1]) if len(fields) >= 3 else None
         except ValueError:
-            skipped += 1
+            e = None
+        if e is None:
+            counts["other"] += 1
             continue
-        entries.append((size, digest))
-    return entries, skipped
+        entries.append(e)
+        counts["sha256" if e[1] == SHA256 else "md5"] += 1
+    return entries, counts
 
 
 def parse_extra(path):
@@ -79,9 +94,13 @@ def parse_extra(path):
             if not line:
                 continue
             fields = line.split()
-            if len(fields) != 2 or len(fields[0]) != 64:
-                raise ValueError("%s line %d: expected '<sha256> <size>' or '<sha256> *'" % (path, n))
-            entries.append((ANY_SIZE if fields[1] == "*" else int(fields[1]), bytes.fromhex(fields[0].lower())))
+            try:
+                e = _entry(fields[0].lower(), fields[1]) if len(fields) == 2 else None
+            except ValueError:
+                e = None
+            if e is None:
+                raise ValueError("%s line %d: expected '<sha256 or md5> <size>' or '<sha256 or md5> *'" % (path, n))
+            entries.append(e)
     return entries
 
 
@@ -95,34 +114,37 @@ def build(clamav_dir, extra, out_dir, keep=3):
             print("hashlist: skipping %s: %s" % (path, e), file=sys.stderr)
             continue
         for name, text in members.items():
-            found, skipped = parse_hash_lines(text, name)
+            found, counts = parse_hash_lines(text, name)
             entries.extend(found)
-            stats["sources"]["%s/%s" % (os.path.basename(path), name)] = {"sha256": len(found), "other": skipped}
+            stats["sources"]["%s/%s" % (os.path.basename(path), name)] = counts
     if extra and os.path.exists(extra):
         found = parse_extra(extra)
         entries.extend(found)
-        stats["sources"][os.path.basename(extra)] = {"sha256": len(found), "other": 0}
+        stats["sources"][os.path.basename(extra)] = {
+            "sha256": sum(1 for e in found if e[1] == SHA256), "md5": sum(1 for e in found if e[1] == MD5), "other": 0}
 
     records = sorted(set(entries))
-    blob = b"".join(RECORD.pack(size, digest) for size, digest in records)
+    del entries
+    blob = b"".join(RECORD.pack(*r) for r in records)
     list_id = hashlib.sha256(blob).hexdigest()[:16]
     os.makedirs(out_dir, exist_ok=True)
-    path = os.path.join(out_dir, "sha256-%s.idx" % list_id)
+    path = os.path.join(out_dir, "%s%s.idx" % (PREFIX, list_id))
     if not os.path.exists(path):
         tmp = path + ".part"
         with open(tmp, "wb") as f:
             f.write(blob)
         os.chmod(tmp, 0o644)
         os.replace(tmp, path)
-    any_size = sum(1 for s, _ in records if s == ANY_SIZE)
-    stats.update(id=list_id, entries=len(records), any_size=any_size, built=int(time.time()))
-    with open(os.path.join(out_dir, "sha256-%s.json" % list_id), "w") as f:
+    stats.update(id=list_id, entries=len(records), built=int(time.time()),
+                 sha256=sum(1 for r in records if r[1] == SHA256), md5=sum(1 for r in records if r[1] == MD5),
+                 any_size=sum(1 for r in records if r[0] == ANY_SIZE))
+    with open(os.path.join(out_dir, "%s%s.json" % (PREFIX, list_id)), "w") as f:
         json.dump(stats, f, indent=1)
     os.utime(path)   # newest first, even if this version existed before
     for old in [i for i in available(out_dir) if i != list_id][max(keep - 1, 0):]:
         for ext in (".idx", ".json"):
             try:
-                os.unlink(os.path.join(out_dir, "sha256-%s%s" % (old, ext)))
+                os.unlink(os.path.join(out_dir, "%s%s%s" % (PREFIX, old, ext)))
             except FileNotFoundError:
                 pass
     return list_id
@@ -130,9 +152,9 @@ def build(clamav_dir, extra, out_dir, keep=3):
 
 def available(out_dir=DEFAULT_OUT):
     """Ids of the indexes kept here, newest first."""
-    paths = glob.glob(os.path.join(out_dir, "sha256-*.idx"))
+    paths = glob.glob(os.path.join(out_dir, PREFIX + "*.idx"))
     paths.sort(key=os.path.getmtime, reverse=True)
-    return [os.path.basename(p)[len("sha256-"):-len(".idx")] for p in paths]
+    return [os.path.basename(p)[len(PREFIX):-len(".idx")] for p in paths]
 
 
 class HashList:
@@ -140,7 +162,7 @@ class HashList:
 
     def __init__(self, list_id, out_dir=DEFAULT_OUT):
         self.id = list_id
-        path = os.path.join(out_dir, "sha256-%s.idx" % list_id)
+        path = os.path.join(out_dir, "%s%s.idx" % (PREFIX, list_id))
         self._f = open(path, "rb")
         size = os.fstat(self._f.fileno()).st_size
         self._n = size // RECORD.size
@@ -176,17 +198,20 @@ class HashList:
     def _with_size(self, size):
         i = self._first(size)
         while i < self._n:
-            s, digest = RECORD.unpack_from(self._m, i * RECORD.size)
+            s, kind, digest = RECORD.unpack_from(self._m, i * RECORD.size)
             if s != size:
                 break
-            yield digest
+            yield kind, digest if kind == SHA256 else digest[:16]
             i += 1
 
     def candidates(self, size):
-        """The distinct hashes listed for files of this size or of any size."""
-        out = set(self._with_size(size))
-        out.update(self._with_size(ANY_SIZE))
-        return sorted(out)
+        """(SHA-256 hashes, MD5 hashes) listed for files of this size or of any size, each
+        sorted and without duplicates."""
+        found = (set(), set())
+        for s in (size, ANY_SIZE):
+            for kind, digest in self._with_size(s):
+                found[kind].add(digest)
+        return sorted(found[SHA256]), sorted(found[MD5])
 
 
 def main(argv=None):
@@ -202,12 +227,13 @@ def main(argv=None):
     args = ap.parse_args(argv)
     if args.cmd == "build":
         list_id = build(args.clamav, args.extra, args.out, args.keep)
-        with open(os.path.join(args.out, "sha256-%s.json" % list_id)) as f:
+        with open(os.path.join(args.out, "%s%s.json" % (PREFIX, list_id))) as f:
             info = json.load(f)
-        print("hashlist %s: %d SHA-256 entries (%d for any size)" % (list_id, info["entries"], info["any_size"]))
+        print("hashlist %s: %d entries: %d MD5, %d SHA-256 (%d for any size)"
+              % (list_id, info["entries"], info["md5"], info["sha256"], info["any_size"]))
         return 0
     for list_id in available(args.out):
-        with open(os.path.join(args.out, "sha256-%s.json" % list_id)) as f:
+        with open(os.path.join(args.out, "%s%s.json" % (PREFIX, list_id))) as f:
             info = json.load(f)
         print(json.dumps(info))
     return 0

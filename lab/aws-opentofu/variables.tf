@@ -106,15 +106,16 @@ variable "known_malware" {
 
 variable "test_malware_hashes" {
   description = <<-EOT
-    Extra entries for the stage 5 list, to test it with harmless files: "<sha256> <size in bytes>"
-    (or "<sha256> *" for any size). Both relays of a pair get the same ones. PowerShell:
-    (Get-FileHash file).Hash and (Get-Item file).Length.
+    Extra entries for the stage 5 list, to test it with harmless files: "<hash> <size in bytes>"
+    (or "<hash> *" for any size), where the hash is the file's SHA-256 or its MD5 (ClamAV's list
+    is mostly MD5). Both relays of a pair get the same ones. PowerShell:
+    (Get-FileHash file).Hash, (Get-FileHash file -Algorithm MD5).Hash and (Get-Item file).Length.
   EOT
   type        = list(string)
   default     = []
 
   validation {
-    condition     = alltrue([for h in var.test_malware_hashes : can(regex("^[0-9A-Fa-f]{64} +([0-9]+|\\*)$", trimspace(h)))])
-    error_message = "Each test_malware_hashes entry must be \"<64 hex digits> <size>\" or \"<64 hex digits> *\"."
+    condition     = alltrue([for h in var.test_malware_hashes : can(regex("^([0-9A-Fa-f]{64}|[0-9A-Fa-f]{32}) +([0-9]+|\\*)$", trimspace(h)))])
+    error_message = "Each test_malware_hashes entry must be \"<hash> <size>\" or \"<hash> *\", the hash being a SHA-256 (64 hex digits) or an MD5 (32)."
   }
 }

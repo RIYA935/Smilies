@@ -246,11 +246,11 @@ What runs, for every attachment (the plan is in the strategy doc's "Stages 2–4
 - **Stage 4, inside ZIP-family files**, from the central directory in the last 4 KB: programs
   inside, archives inside, macros (vbaProject.bin), Java archives, a .docx without `word/`, and
   locked (password-protected) ZIPs.
-- **Stage 5, known malware**: is the file's SHA-256 on ClamAV's list of known-malware hashes? The
-  add-in puts a DPF key pair for the file's SHA-256 in shares 1 and 2. Each relay evaluates its key
-  at every listed hash for files of that size (the size is public), adds the results up, and puts
-  that sum into the MPC job; the two sums add up to 1 if the file is on the list and 0 if not, and
-  each one alone looks random. The job turns that into a remove bit with the other stages, so
+- **Stage 5, known malware**: is the file's MD5 or SHA-256 on ClamAV's list of known-malware
+  hashes? The add-in puts DPF key pairs for the file's SHA-256 and MD5 in shares 1 and 2. Each
+  relay evaluates its keys at every listed hash for files of that size (the size is public), adds
+  the results up, and puts that sum into the MPC job; the two sums add up to 0 if the file isn't
+  on the list (1 or 2 if it is), and each one alone looks random. The job turns that into a remove bit with the other stages, so
   the relays don't learn which stage, or whether stage 5, removed an attachment.
 
 Only one bit per attachment is opened: remove it or not. The warn bit stays shared and goes to
@@ -286,14 +286,20 @@ attachment; the job limit is 300 seconds, so a message with many attachments may
 `unchecked` (raise `job_limit_seconds` in `/etc/mpc-check.conf` on both relays, or use a larger
 `instance_type`). The relays share one availability zone, so this traffic isn't billed.
 Stage 5 adds little: a lookup takes about 0.2 s per 1,000 listed hashes of the file's size
-(per attachment, before the job), and the MPC part is about 120 multiplications per attachment.
+(per attachment, before the job; MD5 entries take half as long), and the MPC part is about 120
+multiplications per attachment.
 
 **The known-malware list (stage 5).** The relays install `clamav-freshclam`, which downloads
-ClamAV's signature databases into `/var/lib/clamav` and keeps them current. Every hour
-`mpc-hashlist.timer` runs `hashlist.py build`, which reads the file hash signatures (`.hsb`:
-`SHA256:size:name`) out of them, keeps the SHA-256 ones (ClamAV's MD5 and SHA-1 entries can't be
-used, the add-in's keys are for SHA-256) and writes an index sorted by size to
-`/var/lib/mpc-check/hashes/sha256-<id>.idx`, where the id is a hash of the entries. A new file
+ClamAV's signature databases into `/var/lib/clamav` and keeps them current (with its database
+test turned off: loading the databases into ClamAV's engine needs more memory than a t3.micro
+has, and only the hash lists are used). Every hour `mpc-hashlist.timer` runs `hashlist.py
+build`, which reads the whole-file hash signatures (`.hdb` and `.hsb`: `hash:size:name`) out of
+them, keeps the MD5 and SHA-256 ones (about 540,000 MD5 and a few hundred SHA-256; the handful
+of SHA-1 entries are skipped) and writes an index sorted by size to
+`/var/lib/mpc-check/hashes/hashes-<id>.idx`, where the id is a hash of the entries. The add-in
+sends a key pair for each attachment's SHA-256 and one for its MD5; each relay evaluates the
+SHA-256 key at the listed SHA-256s of the file's size and the MD5 key at the listed MD5s, and
+inputs the total. A new file
 is written only when the entries changed, and the last 6 are kept. Before a job, relay A sends
 the ids it has and relay B picks the newest one it also has; both look up in that one. If they
 have none in common (one relay updated and the other not yet, or `hashlist.py` hasn't run yet,
@@ -311,9 +317,10 @@ Variables: `malware_engine` (`mpc`, or `stub`) and `encrypted_zip` (`warn`, or `
 every locked ZIP).
 
 **Try stage 5.** Real malware isn't needed: put a harmless file's hash on the list. In PowerShell,
-`(Get-FileHash .\test.txt).Hash` and `(Get-Item .\test.txt).Length`; add them to
-`terraform.tfvars` as `test_malware_hashes = ["<hash> <length>"]` and run `tofu apply` (this
-rebuilds the relays: their user data changes). Within the hour both relays' lists hold it
+`(Get-FileHash .\test.txt -Algorithm MD5).Hash` (or `(Get-FileHash .\test.txt).Hash` for the
+SHA-256) and `(Get-Item .\test.txt).Length`; add them to `terraform.tfvars` as
+`test_malware_hashes = ["<hash> <length>"]` and run `tofu apply` (this rebuilds the relays: their
+user data changes). Within the hour both relays' lists hold it
 (`hashlist.py stats` shows `extra-hashes.txt` with 1 entry; to rebuild at once,
 `sudo systemctl start mpc-hashlist` on each). Send bob `test.txt` with another file: the add-in
 rejoins the message without `test.txt` and names it in the banner, and the header says

@@ -294,19 +294,24 @@ rebuilding, the padding must be zeros and the name must contain none, so a chang
 separately, with fresh randomness.
 
 **DPF keys.** For the body and each attachment, the add-in makes a pair of keys for a
-distributed point function (`Dpf.cs`: the Boyle–Gilboa–Ishai construction, 256-bit inputs,
-outputs mod 2^61 − 1, AES-128 as the PRG) for the point "1 at the item's SHA-256, 0 everywhere
-else". Key 1 goes in share 1 and key 2 in share 2; with more servers, the other shares carry none.
-Each key alone looks random, so a relay learns nothing about the hash. In stage 5 the recipient's
-two entry relays evaluate their keys at every hash on ClamAV's known-malware list (for files of
-the attachment's size): the two sums are shares of "this file is on the list", and an attachment
-on it is removed like one stages 2–4 remove (see the lab's
-[Malware checks](../lab/aws-opentofu/README.md#malware-checks-stages-25)). A key is 4,381 bytes.
+distributed point function (`Dpf.cs`: the Boyle–Gilboa–Ishai construction, outputs mod
+2^61 − 1, AES-128 as the PRG) for the point "1 at the item's SHA-256, 0 everywhere else", and
+for each attachment a second pair for its MD5. Key 1 of each pair goes in share 1 and key 2 in
+share 2, back to back after the share bytes (SHA-256 first); with more servers, the other shares
+carry none. Each key alone looks random, so a relay learns nothing about the hash. In stage 5
+the recipient's two entry relays evaluate their keys at every hash on ClamAV's known-malware
+list for files of the attachment's size (MD5 keys at the MD5 entries, which are most of ClamAV's
+list, SHA-256 keys at the SHA-256 ones): the two sums are shares of "this file is on the list",
+and an attachment on it is removed like one stages 2–4 remove (see the lab's
+[Malware checks](../lab/aws-opentofu/README.md#malware-checks-stages-25)). A key records its
+input size: 4,381 bytes for a SHA-256 (256 bits), 2,205 for an MD5 (128 bits), so each
+attachment carries about 6.6 KB of keys per share.
 
-**The key check.** When rebuilding, the add-in evaluates both keys at the SHA-256 of what it
-rebuilt; they must give 1. Adding byte shares mod 256 always gives *some* bytes, so this is how it
+**The key check.** When rebuilding, the add-in evaluates both keys of each pair at the SHA-256
+(and, for an attachment, the MD5) of what it rebuilt; each pair must give 1, and shares 1 and 2
+must carry exactly those keys. Adding byte shares mod 256 always gives *some* bytes, so this is how it
 notices a share a relay changed, shares of different messages, or keys the sender made for other
-content (to hide a file from the stage 5 lookup). Such a message isn't rebuilt: its chunks get the
+content or leaves the MD5 keys out (to hide a file from the stage 5 lookup). Such a message isn't rebuilt: its chunks get the
 category "MPC: failed malware checks" and go to Junk Email, like a failed malware check. The same
 happens for any other reason the shares can't be rebuilt (a share file that can't be read, shares
 that don't match each other, a name field that doesn't read): the outcome depends only on the

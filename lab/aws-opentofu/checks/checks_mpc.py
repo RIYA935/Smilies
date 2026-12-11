@@ -43,8 +43,9 @@ def attachment_shares(data):
 
 
 def attachment_files(data):
-    """[(number, share bytes, DPF key bytes or None)] of the attachment share files in a chunk,
-    sorted by number."""
+    """[(number, share bytes, DPF key area or None)] of the attachment share files in a chunk,
+    sorted by number. The key area holds this relay's keys back to back (dpf.split_keys): for the
+    file's SHA-256, then for its MD5."""
     msg = email.message_from_bytes(data, policy=email.policy.compat32)
     found = {}
     for part in msg.walk():
@@ -82,24 +83,30 @@ def summary(shares):
 
 def hash_sums(files, hash_list):
     """Stage 5: this relay's share, mod p, of "attachment i is on the hash list", for each of
-    files = [(number, share, key)]: its DPF key evaluated at every listed hash of the file's size
-    (and of any size), added up. 0 for an attachment without a valid key: the recipient's add-in
-    refuses those anyway. hash_list None (the relays hold no common list) gives all zeros."""
+    files = [(number, share, key area)]: its SHA-256 key evaluated at every listed SHA-256 of the
+    file's size (and of any size), plus its MD5 key at every listed MD5 of that size, added up.
+    The two relays' sums add up to 1 (or 2, if both hashes are listed) for a listed file, 0 for
+    one that isn't. A missing or unreadable key counts 0: the recipient's add-in refuses such a
+    message anyway. hash_list None (the relays hold no common list) gives all zeros."""
     if hash_list is None:
         return [0] * len(files)
     import dpf
     evaluator = dpf.Dpf()
     sums = []
-    for number, share, key in files:
+    for number, share, area in files:
+        keys = {}
         try:
-            k = dpf.DpfKey(key) if key else None
+            for raw in dpf.split_keys(area or b""):
+                k = dpf.DpfKey(raw)
+                keys.setdefault(k.domain_bits, k)   # the first of each size
         except ValueError:
-            k = None
-        if k is None:
-            sums.append(0)
-            continue
-        candidates = hash_list.candidates(len(share) - P.NAME_FIELD)
-        sums.append(evaluator.sum_over(k, candidates) if candidates else 0)
+            pass
+        sha256s, md5s = hash_list.candidates(len(share) - P.NAME_FIELD)
+        total = 0
+        for k, listed in ((keys.get(dpf.SHA256_BITS), sha256s), (keys.get(dpf.MD5_BITS), md5s)):
+            if k is not None and listed:
+                total += evaluator.sum_over(k, listed)
+        sums.append(total % dpf.P)
     return sums
 
 

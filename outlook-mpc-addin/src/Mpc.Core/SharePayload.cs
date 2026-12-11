@@ -1,4 +1,6 @@
 using System;
+using System.Collections.Generic;
+using System.Linq;
 using System.Text;
 
 namespace Mpc.Core
@@ -26,8 +28,10 @@ namespace Mpc.Core
     ///                 version 2: exactly "length" bytes, one share byte per data byte
     ///                 version 1: 8n bytes, n = ceil(length / 7) field elements, 8 bytes each
     /// version 2 only, after the share:
-    ///          4    length of this relay's DPF key (0 if it has none)
-    ///               the DPF key (see <see cref="Mpc.Core.DpfKey"/>), for the SHA-256 of the body or file
+    ///          4    length of this relay's DPF keys, all together (0 if it has none)
+    ///               the DPF keys (see <see cref="Mpc.Core.DpfKey"/>), back to back; each key's
+    ///               header gives its length. The body has one, for its SHA-256; an attachment
+    ///               has two: for the file's SHA-256, then for its MD5 (stage 5 looks both up).
     /// </code>
     /// In version 2 byte i of the share is a share of byte i of the data, so the MPC relays can
     /// read any byte range (the first bytes of a file, the end of a ZIP) at a known position.
@@ -43,8 +47,8 @@ namespace Mpc.Core
 
         private static readonly byte[] Magic = Encoding.ASCII.GetBytes("SMLS");
 
-        /// <summary>A version 2 share: byte shares mod 256, and this relay's DPF key (or null).</summary>
-        public SharePayload(ShareKind kind, int attachmentNumber, byte[] shareBytes, byte[] dpfKey = null)
+        /// <summary>A version 2 share: byte shares mod 256, and this relay's encoded DPF keys (or none).</summary>
+        public SharePayload(ShareKind kind, int attachmentNumber, byte[] shareBytes, IEnumerable<byte[]> dpfKeys = null)
         {
             CheckKind(kind, attachmentNumber);
             if (shareBytes == null) throw new ArgumentNullException("shareBytes");
@@ -54,7 +58,7 @@ namespace Mpc.Core
             AttachmentNumber = attachmentNumber;
             DataLength = shareBytes.Length;
             Bytes = shareBytes;
-            DpfKey = dpfKey != null && dpfKey.Length > 0 ? dpfKey : null;
+            DpfKeys = (dpfKeys ?? Enumerable.Empty<byte[]>()).Where(k => k != null && k.Length > 0).ToList();
         }
 
         /// <summary>A version 1 share: 7 bytes per field element mod 2^61 - 1.</summary>
@@ -68,6 +72,7 @@ namespace Mpc.Core
             }
 
             Version = FormatVersionV1;
+            DpfKeys = new List<byte[]>();
             Kind = kind;
             AttachmentNumber = attachmentNumber;
             DataLength = dataLength;
@@ -87,14 +92,14 @@ namespace Mpc.Core
         public ulong[] Elements { get; private set; }
 
         /// <summary>
-        /// Version 2: this relay's DPF key for the SHA-256 of the body or file (encoded
-        /// <see cref="Mpc.Core.DpfKey"/>), or null if this share has none. Null for version 1.
+        /// Version 2: this relay's encoded DPF keys (<see cref="Mpc.Core.DpfKey"/>), in order: for
+        /// the SHA-256, then (attachments) for the MD5. Empty if this share has none, and for version 1.
         /// </summary>
-        public byte[] DpfKey { get; private set; }
+        public IReadOnlyList<byte[]> DpfKeys { get; private set; }
 
         public byte[] Encode()
         {
-            int keyLength = DpfKey == null ? 0 : DpfKey.Length;
+            int keyLength = DpfKeys == null ? 0 : DpfKeys.Sum(k => k.Length);
             long bodyLength = Version == FormatVersion ? Bytes.Length + 4L + keyLength : 8L * Elements.Length;
             var bytes = new byte[HeaderLength + bodyLength];
             Buffer.BlockCopy(Magic, 0, bytes, 0, 4);
@@ -108,7 +113,12 @@ namespace Mpc.Core
             {
                 Buffer.BlockCopy(Bytes, 0, bytes, HeaderLength, Bytes.Length);
                 WriteLittleEndian(bytes, HeaderLength + Bytes.Length, (ulong)keyLength, 4);
-                if (keyLength > 0) Buffer.BlockCopy(DpfKey, 0, bytes, HeaderLength + Bytes.Length + 4, keyLength);
+                int at = HeaderLength + Bytes.Length + 4;
+                foreach (byte[] key in DpfKeys)
+                {
+                    Buffer.BlockCopy(key, 0, bytes, at, key.Length);
+                    at += key.Length;
+                }
             }
             else
             {
@@ -162,13 +172,18 @@ namespace Mpc.Core
                 {
                     throw new FormatException("Share file is " + bytes.Length + " bytes, but its DPF key length says " + ((ulong)keyAt + 4 + keyLength) + ".");
                 }
-                byte[] key = null;
-                if (keyLength > 0)
+                var keys = new List<byte[]>();
+                int at = keyAt + 4;
+                while (at < bytes.Length)
                 {
-                    key = new byte[keyLength];
-                    Buffer.BlockCopy(bytes, keyAt + 4, key, 0, (int)keyLength);
+                    int one = Mpc.Core.DpfKey.LengthAt(bytes, at);
+                    if (bytes.Length - at < one) throw new FormatException("The last DPF key in the share file is cut short.");
+                    var key = new byte[one];
+                    Buffer.BlockCopy(bytes, at, key, 0, one);
+                    keys.Add(key);
+                    at += one;
                 }
-                return new SharePayload(kind, number, share, key);
+                return new SharePayload(kind, number, share, keys);
             }
 
             long count = AdditiveSharing.ElementCount((long)length);

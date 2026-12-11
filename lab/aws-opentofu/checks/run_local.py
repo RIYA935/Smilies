@@ -7,8 +7,8 @@ MPSPDZ_DIR is an MP-SPDZ release directory with Player-Data certificates for P0 
 (Scripts/setup-ssl.sh 2) and checks_policy.py + smilies_checks.mpc in Programs/Source. Each
 attachment is split into two random byte shares, as the add-in does; the reconstructed warn bit
 and the removed list must equal the reference's. With --hashes, stage 5 runs too: every third
-attachment is put on a hash list, each gets a DPF key pair for its SHA-256 as the add-in makes
-them, and one more file is added whose sums don't add up to 0 or 1 (a sender's broken keys),
+attachment is put on a hash list (by MD5, every sixth also by SHA-256), each gets DPF key pairs
+for its SHA-256 and MD5 as the add-in makes them, and one more file is added whose sums don't add up to 0 or 1 (a sender's broken keys),
 which must count as listed.
 """
 import hashlib
@@ -57,20 +57,23 @@ def random_attachment(rng):
 
 
 def stage5_sums(attachments):
-    """(listed SHA-256s, party 0's sums, party 1's sums), with real DPF keys (needs AES from
-    the cryptography package)."""
+    """(listed hashes, party 0's sums, party 1's sums), with real DPF keys as the add-in makes
+    them (SHA-256 and MD5; needs AES from the cryptography package). Every third file is listed
+    by its MD5 and every sixth also by its SHA-256 (both lookups hit: the sums add up to 2)."""
     import dpf
     d = dpf.Dpf()
-    listed = [hashlib.sha256(a[checks_ref.P.NAME_FIELD:]).digest() for a in attachments[::3]]
+    body = [a[checks_ref.P.NAME_FIELD:] for a in attachments]
+    md5s = [hashlib.md5(c).digest() for c in body[::3]] + [hashlib.md5(b"decoy").digest()]
+    sha256s = [hashlib.sha256(c).digest() for c in body[::6]] + [hashlib.sha256(b"decoy").digest()]
     sums = ([], [])
-    for att in attachments:
-        content = att[checks_ref.P.NAME_FIELD:]
-        keys = [dpf.DpfKey(k) for k in dpf.generate(hashlib.sha256(content).digest())]
-        candidates = sorted(set(listed + [hashlib.sha256(b"decoy").digest()]))
+    for content in body:
+        sha_keys = [dpf.DpfKey(k) for k in dpf.generate(hashlib.sha256(content).digest())]
+        md5_keys = [dpf.DpfKey(k) for k in dpf.generate(hashlib.md5(content).digest())]
         for p in (0, 1):
-            sums[p].append(d.sum_over(keys[p], candidates))
+            sums[p].append((d.sum_over(sha_keys[p], sorted(set(sha256s))) +
+                            d.sum_over(md5_keys[p], sorted(set(md5s)))) % dpf.P)
     sums[0][-1] = (sums[0][-1] + 4) % checks_mpc.PRIME   # broken keys: 0+... gives 4 or 5, not a bit
-    listed.append(hashlib.sha256(attachments[-1][checks_ref.P.NAME_FIELD:]).digest())
+    listed = md5s + sha256s + [hashlib.sha256(body[-1]).digest()]
     return listed, sums
 
 

@@ -10,17 +10,20 @@ namespace Mpc.Core
     /// nothing about α; evaluating both at the same x and adding the results (mod p) gives β if
     /// x = α and 0 otherwise.
     /// <para>
-    /// Encoding (<see cref="EncodedLength"/> = 4381 bytes):
+    /// Encoding (<see cref="EncodedLengthFor"/>: 4381 bytes for n = 256, a SHA-256; 2205 for
+    /// n = 128, an MD5):
     /// <code>
-    /// offset  size        field
-    ///   0      1          key format version, 1
-    ///   1      1          party, 0 or 1
-    ///   2      2          domain size in bits, 256 (little-endian)
-    ///   4      1          PRG: 1 = AES-128 with two fixed keys (see Dpf)
-    ///   5     16          seed
-    ///  21     256 x 17    correction word per level: 16-byte seed, then 1 byte (bit 0: left t, bit 1: right t)
-    /// 4373     8          output correction word, below p (little-endian)
+    /// offset   size        field
+    ///   0       1          key format version, 1
+    ///   1       1          party, 0 or 1
+    ///   2       2          domain size n in bits, 256 or 128 (little-endian)
+    ///   4       1          PRG: 1 = AES-128 with two fixed keys (see Dpf)
+    ///   5      16          seed
+    ///  21      n x 17      correction word per level: 16-byte seed, then 1 byte (bit 0: left t, bit 1: right t)
+    ///  21+17n   8          output correction word, below p (little-endian)
     /// </code>
+    /// The domain size is part of the key, so a reader knows each key's length from its first
+    /// four bytes.
     /// </para>
     /// </summary>
     public sealed class DpfKey
@@ -28,11 +31,18 @@ namespace Mpc.Core
         public const byte FormatVersion = 1;
         public const byte PrgAes128 = 1;
         public const int SeedLength = 16;
-        public const int EncodedLength = 5 + SeedLength + Dpf.DomainBits * (SeedLength + 1) + 8;
+        public const int HeaderLength = 5;
 
-        internal DpfKey(int party, byte[] seed, byte[][] seedCorrections, byte[] bitCorrections, ulong outputCorrection)
+        /// <summary>The encoded length of a key over <paramref name="domainBits"/>-bit inputs.</summary>
+        public static int EncodedLengthFor(int domainBits)
+        {
+            return HeaderLength + SeedLength + domainBits * (SeedLength + 1) + 8;
+        }
+
+        internal DpfKey(int party, int domainBits, byte[] seed, byte[][] seedCorrections, byte[] bitCorrections, ulong outputCorrection)
         {
             Party = party;
+            DomainBits = domainBits;
             Seed = seed;
             SeedCorrections = seedCorrections;
             BitCorrections = bitCorrections;
@@ -41,6 +51,15 @@ namespace Mpc.Core
 
         /// <summary>0 or 1: which of the two keys this is.</summary>
         public int Party { get; private set; }
+
+        /// <summary>Input size in bits: 256 (a SHA-256) or 128 (an MD5).</summary>
+        public int DomainBits { get; private set; }
+
+        /// <summary>Input size in bytes: 32 or 16.</summary>
+        public int InputLength { get { return DomainBits / 8; } }
+
+        /// <summary>The length of this key's encoding.</summary>
+        public int EncodedLength { get { return EncodedLengthFor(DomainBits); } }
 
         internal byte[] Seed { get; private set; }
         internal byte[][] SeedCorrections { get; private set; }
@@ -52,12 +71,12 @@ namespace Mpc.Core
             var bytes = new byte[EncodedLength];
             bytes[0] = FormatVersion;
             bytes[1] = (byte)Party;
-            bytes[2] = (byte)(Dpf.DomainBits & 0xFF);
-            bytes[3] = (byte)(Dpf.DomainBits >> 8);
+            bytes[2] = (byte)(DomainBits & 0xFF);
+            bytes[3] = (byte)(DomainBits >> 8);
             bytes[4] = PrgAes128;
-            Buffer.BlockCopy(Seed, 0, bytes, 5, SeedLength);
-            int at = 5 + SeedLength;
-            for (int i = 0; i < Dpf.DomainBits; i++)
+            Buffer.BlockCopy(Seed, 0, bytes, HeaderLength, SeedLength);
+            int at = HeaderLength + SeedLength;
+            for (int i = 0; i < DomainBits; i++)
             {
                 Buffer.BlockCopy(SeedCorrections[i], 0, bytes, at, SeedLength);
                 bytes[at + SeedLength] = BitCorrections[i];
@@ -67,21 +86,34 @@ namespace Mpc.Core
             return bytes;
         }
 
+        /// <summary>
+        /// The length of the key that starts at <paramref name="offset"/>, from its header:
+        /// FormatException if the header isn't a key's or its domain size isn't supported.
+        /// </summary>
+        public static int LengthAt(byte[] bytes, int offset)
+        {
+            if (bytes == null || offset < 0 || bytes.Length - offset < HeaderLength) throw new FormatException("Too short to be a DPF key.");
+            if (bytes[offset] != FormatVersion) throw new FormatException("Unsupported DPF key version " + bytes[offset] + ".");
+            int domainBits = bytes[offset + 2] | (bytes[offset + 3] << 8);
+            if (!Dpf.IsSupportedDomain(domainBits)) throw new FormatException("Unsupported DPF domain size " + domainBits + ".");
+            return EncodedLengthFor(domainBits);
+        }
+
         /// <summary>Reads a key, checking every field. Throws FormatException if it isn't one.</summary>
         public static DpfKey Decode(byte[] bytes)
         {
-            if (bytes == null || bytes.Length != EncodedLength) throw new FormatException("A DPF key is " + EncodedLength + " bytes.");
-            if (bytes[0] != FormatVersion) throw new FormatException("Unsupported DPF key version " + bytes[0] + ".");
+            int length = LengthAt(bytes, 0);
+            if (bytes.Length != length) throw new FormatException("This DPF key is " + length + " bytes, not " + bytes.Length + ".");
             if (bytes[1] > 1) throw new FormatException("DPF key party must be 0 or 1.");
-            if ((bytes[2] | (bytes[3] << 8)) != Dpf.DomainBits) throw new FormatException("Unsupported DPF domain size.");
             if (bytes[4] != PrgAes128) throw new FormatException("Unsupported DPF PRG " + bytes[4] + ".");
+            int domainBits = bytes[2] | (bytes[3] << 8);
 
             var seed = new byte[SeedLength];
-            Buffer.BlockCopy(bytes, 5, seed, 0, SeedLength);
-            var seedCw = new byte[Dpf.DomainBits][];
-            var bitCw = new byte[Dpf.DomainBits];
-            int at = 5 + SeedLength;
-            for (int i = 0; i < Dpf.DomainBits; i++)
+            Buffer.BlockCopy(bytes, HeaderLength, seed, 0, SeedLength);
+            var seedCw = new byte[domainBits][];
+            var bitCw = new byte[domainBits];
+            int at = HeaderLength + SeedLength;
+            for (int i = 0; i < domainBits; i++)
             {
                 seedCw[i] = new byte[SeedLength];
                 Buffer.BlockCopy(bytes, at, seedCw[i], 0, SeedLength);
@@ -92,21 +124,22 @@ namespace Mpc.Core
             ulong output = 0;
             for (int k = 7; k >= 0; k--) output = (output << 8) | bytes[at + k];
             if (!PrimeField.IsElement(output)) throw new FormatException("DPF output correction word is not below p.");
-            return new DpfKey(bytes[1], seed, seedCw, bitCw, output);
+            return new DpfKey(bytes[1], domainBits, seed, seedCw, bitCw, output);
         }
     }
 
     /// <summary>
-    /// Two-party distributed point function over 256-bit inputs with outputs in Z_p
+    /// Two-party distributed point function over 256-bit or 128-bit inputs with outputs in Z_p
     /// (p = 2^61 - 1): the tree construction of Boyle, Gilboa and Ishai, "Function Secret Sharing:
-    /// Improvements and Extensions" (CCS 2016), figure 1.
+    /// Improvements and Extensions" (CCS 2016), figure 1. The input size is the length of α.
     /// <para>
-    /// The sender's add-in makes a key pair for the SHA-256 of the body and of each attachment
-    /// (α = the hash, β = 1) and puts one key in each MPC relay's share. Later stages let the
-    /// relays evaluate their key at every hash on a public list: the two sums are shares of
-    /// "this file is on the list" (stage 5). The recipient's add-in evaluates both keys at the
-    /// SHA-256 of what it rebuilt: they must give 1, which shows the keys are for that content,
-    /// and so also that no share was changed and the shares belong together.
+    /// The sender's add-in makes a key pair for the SHA-256 of the body and of each attachment,
+    /// and one for the MD5 of each attachment (α = the hash, β = 1), and puts one key of each
+    /// pair in each MPC relay's share. The relays evaluate their keys at every hash on a public
+    /// list (stage 5): the two sums are shares of "this file is on the list". The recipient's
+    /// add-in evaluates both keys of each pair at the hash of what it rebuilt: they must give 1,
+    /// which shows the keys are for that content, and so also that no share was changed and the
+    /// shares belong together.
     /// </para>
     /// <para>
     /// PRG: G(s) = (AES_KL(s) xor s, AES_KR(s) xor s), with two fixed public AES-128 keys KL and
@@ -118,8 +151,16 @@ namespace Mpc.Core
     /// </summary>
     public sealed class Dpf : IDisposable
     {
-        public const int DomainBits = 256;
-        public const int InputLength = DomainBits / 8;
+        /// <summary>Input size for a SHA-256.</summary>
+        public const int Sha256Bits = 256;
+
+        /// <summary>Input size for an MD5.</summary>
+        public const int Md5Bits = 128;
+
+        public static bool IsSupportedDomain(int domainBits)
+        {
+            return domainBits == Sha256Bits || domainBits == Md5Bits;
+        }
 
         private static readonly byte[] KeyLeft = FixedKey("SMILIES DPF v1 PRG left");
         private static readonly byte[] KeyRight = FixedKey("SMILIES DPF v1 PRG right");
@@ -145,10 +186,15 @@ namespace Mpc.Core
             _aesRight.Dispose();
         }
 
-        /// <summary>Makes the two keys of "β at α, 0 everywhere else". α is 32 bytes.</summary>
+        /// <summary>
+        /// Makes the two keys of "β at α, 0 everywhere else". α is 32 bytes (a SHA-256) or 16
+        /// bytes (an MD5), which sets the keys' input size.
+        /// </summary>
         public DpfKey[] Generate(byte[] alpha, ulong beta, RandomNumberGenerator rng)
         {
-            CheckInput(alpha, "alpha");
+            if (alpha == null) throw new ArgumentNullException("alpha");
+            int domainBits = alpha.Length * 8;
+            if (!IsSupportedDomain(domainBits)) throw new ArgumentException("DPF inputs are 32 bytes (a SHA-256) or 16 bytes (an MD5).", "alpha");
             PrimeField.CheckElement(beta);
             if (rng == null) throw new ArgumentNullException("rng");
 
@@ -159,9 +205,9 @@ namespace Mpc.Core
             byte[] s0 = (byte[])seed0.Clone(), s1 = (byte[])seed1.Clone();
             int t0 = 0, t1 = 1;
 
-            var seedCw = new byte[DomainBits][];
-            var bitCw = new byte[DomainBits];
-            for (int i = 0; i < DomainBits; i++)
+            var seedCw = new byte[domainBits][];
+            var bitCw = new byte[domainBits];
+            for (int i = 0; i < domainBits; i++)
             {
                 byte[] s0L, s0R, s1L, s1R;
                 int t0L, t0R, t1L, t1R;
@@ -193,20 +239,21 @@ namespace Mpc.Core
 
             return new[]
             {
-                new DpfKey(0, seed0, seedCw, bitCw, cw),
-                new DpfKey(1, seed1, seedCw, bitCw, cw),
+                new DpfKey(0, domainBits, seed0, seedCw, bitCw, cw),
+                new DpfKey(1, domainBits, seed1, seedCw, bitCw, cw),
             };
         }
 
-        /// <summary>This key's share of f(x), mod p. x is 32 bytes.</summary>
+        /// <summary>This key's share of f(x), mod p. x has the key's input size (32 or 16 bytes).</summary>
         public ulong Evaluate(DpfKey key, byte[] x)
         {
             if (key == null) throw new ArgumentNullException("key");
-            CheckInput(x, "x");
+            if (x == null) throw new ArgumentNullException("x");
+            if (x.Length != key.InputLength) throw new ArgumentException("This key's inputs are " + key.InputLength + " bytes.", "x");
 
             byte[] s = (byte[])key.Seed.Clone();
             int t = key.Party;
-            for (int i = 0; i < DomainBits; i++)
+            for (int i = 0; i < key.DomainBits; i++)
             {
                 byte[] sL, sR;
                 int tL, tR;
@@ -277,12 +324,6 @@ namespace Mpc.Core
             var r = new byte[a.Length];
             for (int k = 0; k < r.Length; k++) r[k] = (byte)(a[k] ^ b[k]);
             return r;
-        }
-
-        private static void CheckInput(byte[] x, string name)
-        {
-            if (x == null) throw new ArgumentNullException(name);
-            if (x.Length != InputLength) throw new ArgumentException("DPF inputs are " + InputLength + " bytes (a SHA-256).", name);
         }
 
         private static byte[] FixedKey(string label)
