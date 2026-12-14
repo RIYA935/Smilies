@@ -366,6 +366,22 @@ shortener. Cost (measured here, two parties on one machine): a 58 KB body with 2
 number of links, not with the size of the lists. A job that takes longer than
 `job_limit_seconds` (300) goes on unchecked.
 
+**Benchmark stage 9.** `bench.py` (on every relay, in `/usr/local/lib/mpc-check/`) runs stage 9
+between the two relays of a pair over the real network, on synthetic bodies of chosen sizes with
+chosen numbers of links, and writes each step's time, the data each relay sent and the rounds
+(from MP-SPDZ's log) to a CSV. Run it on relay-a and relay-b at about the same time, with the
+same arguments, while no mail is being checked (it uses the same MP-SPDZ port as the jobs):
+
+```
+sudo -u mpccheck python3 /usr/local/lib/mpc-check/bench.py --domain blue.mpc --sizes 2,16,64,256 --links 1,10,50 --repeat 3 --out /tmp/bench.csv
+```
+
+Each relay prints one line per case and writes `/tmp/bench.csv`; relay B's lines end in
+`hit 1` when the lookups found the listed link the bodies contain. Relay A's CSV also has the
+time to tag a list of `--list-size` entries. Measured with both relays on one machine (no real
+network): 2 KB with 1 link 0.8 s; 200 KB with 70 links 32 s and 3.4 GB sent per relay. Tagging
+costs about 40 MB per link, so on AWS the network between the relays matters.
+
 **Try stage 9.** In `terraform.tfvars`:
 `test_malicious_links = ["malware domain bad-example.test", "phishing link https://phish-example.test/login"]`,
 then `tofu apply` (this rebuilds the servers). Check the lists on relay-a:

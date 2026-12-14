@@ -221,6 +221,7 @@ locals {
     "links_params.py"        = "checks/links_params.py"
     "links.py"               = "checks/links.py"
     "linklist.py"            = "checks/linklist.py"
+    "bench.py"               = "checks/bench.py"
     "smilies_links_find.mpc" = "checks/smilies_links_find.mpc"
     "smilies_links_tag.mpc"  = "checks/smilies_links_tag.mpc"
     "smilies_checks.mpc"     = "checks/smilies_checks.mpc"
