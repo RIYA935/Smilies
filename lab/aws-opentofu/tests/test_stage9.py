@@ -29,8 +29,14 @@ def pieces(link, scheme_len):
 class Candidates(unittest.TestCase):
     def test_host_suffixes_and_whole_link(self):
         self.assertEqual(pieces(b"https://login.Evil.com/a/b?c=1 more", 8),
-                         sorted(["login.Evil.com", "Evil.com", "com", "login.Evil.com/a/b?c=1",
-                                 "login.Evil.com/a/b?c=", "login.Evil.com/a/b?c"]))
+                         sorted(["login.Evil.com", "Evil.com", "com", "login.Evil.com/a/b?c=1"]))
+
+    def test_only_a_trailing_slash_or_period_is_dropped(self):
+        self.assertNotIn("phish.test/login", pieces(b"https://phish.test/login2 ", 8), "login2 isn't login")
+        self.assertNotIn("phish.test/logi", pieces(b"https://phish.test/login ", 8))
+        for link in (b"https://phish.test/login/ ", b"https://phish.test/login. ", b"https://phish.test/login/. ",
+                     b"https://phish.test/login, ", b"https://phish.test/login) ", b"https://phish.test/login!) "):
+            self.assertIn("phish.test/login", pieces(link, 8), link)
 
     def test_port_userinfo_and_www(self):
         self.assertIn("evil.net", pieces(b"https://paypal.com@evil.net/x ", 8), "the host after @")
@@ -168,7 +174,8 @@ class Programs(unittest.TestCase):
         self.assertTrue(set(expected) <= set(tags), "every valid candidate's tag is there")
         for listed, hit in ((b"evil.com", 1), (b"evil.net", 1), (b"login.evil.com/path/x?y=1", 1),
                             (b"www.example.org/a", 1), (b"1.2.3.4", 1), (b"example.org", 1), (b"good.com/r", 0),
-                            (b"vil.com", 0), (b"evil.co", 0)):
+                            (b"vil.com", 0), (b"evil.co", 0), (b"login.evil.com/path/x?y=", 0),
+                            (b"1.2.3.4:80/z", 1), (b"1.2.3.4:80/", 0)):
             self.assertEqual(int(L.prf(keys, L.fingerprint(listed)) in set(tags)), hit, listed)
 
     def test_run_links_in_pieces_and_batches(self):

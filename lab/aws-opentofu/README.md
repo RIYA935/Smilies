@@ -343,8 +343,9 @@ all run by the two entry relays (`checks/links.py`, `smilies_links_find.mpc`,
    where the host ends (the first `/`, `:`, `?` or end character after the scheme) and where the
    link ends (space, quote, `<`, `>`, `#`, a line break). Candidate pieces: the host and each part
    of it after a dot or an `@` (so `cdn.evil.test` matches a listed `evil.test`), and the whole
-   link without its scheme, also without its last one or two characters (a trailing `/`, `.`,
-   or `/.`). Every position of the window is a slot, filled with a piece's fingerprint (linear,
+   link without its scheme, also without its last one or two characters if they are a `/` or
+   punctuation after a link in a sentence (`.`, `,`, `;`, `:`, `!`, `?`, `)`), so
+   `https://x.test/login/.` matches a listed `x.test/login` but `https://x.test/login2` doesn't. Every position of the window is a slot, filled with a piece's fingerprint (linear,
    so computed locally) or a random value; relay A's keyed PRF (24 rounds of x ↦ (x + k)^17, a
    new key for each message) is applied in MPC and the tags are opened to relay B only.
 3. Relay A has sent relay B, with "start", the tags of its lists' entries under the same key.

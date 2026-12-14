@@ -13,8 +13,9 @@
 #   - every host suffix [a, t) with h <= a < t and a == h or the byte before a in BEFORE_DOMAIN:
 #     the host itself and each part of it after a dot (or an @), so a listed domain also matches
 #     its subdomains;
-#   - the whole link without its scheme, [h, e), [h, e - 1) and [h, e - 2) (a trailing "/", "."
-#     or "/."), if at least FULL_MIN, FULL_MIN + 1 and FULL_MIN + 2 bytes long.
+#   - the whole link without its scheme, [h, e); [h, e - 1) if the last byte is one of TRAILING
+#     (a slash, or punctuation after a link in a sentence); [h, e - 2) if the last two are; each
+#     if at least FULL_MIN bytes are left.
 # Every position is a candidate slot; a slot that isn't a valid candidate gets a random value.
 # Each slot's linear fingerprint is computed locally, then relay A's keyed PRF is applied in MPC
 # and the tags are opened to relay B (party 1) only.
@@ -105,6 +106,7 @@ end_chars = equals(L.END_CHARS)
 S_end = to_array(end_chars)
 S_host = to_array((end_chars + equals(L.AFTER_DOMAIN)) * (J >= H))
 before = equals(L.BEFORE_DOMAIN)
+trail = to_array(equals(L.TRAILING))
 prefix_or(S_end)
 prefix_or(S_host)
 
@@ -130,13 +132,18 @@ p_t = sint(0, size=n)
 p_e = sint(0, size=n)
 p_e1 = sint(0, size=n)
 p_e2 = sint(0, size=n)
+last_ok = sint(0, size=n)            # the link's last byte is one of TRAILING
+last2_ok = sint(0, size=n)           # its last two are
+trail2 = [None, None] + [trail.get_vector((j - 1) * n, n) * trail.get_vector((j - 2) * n, n) for j in range(2, W + 1)]
 for j in range(W + 1):
     p_t = p_t + t_hot[j] * PF[j]
     p_e = p_e + e_hot[j] * PF[j]
     if j > 0:
         p_e1 = p_e1 + e_hot[j] * PF[j - 1]
+        last_ok = last_ok + e_hot[j] * trail.get_vector((j - 1) * n, n)
     if j > 1:
         p_e2 = p_e2 + e_hot[j] * PF[j - 2]
+        last2_ok = last2_ok + e_hot[j] * trail2[j]
 
 # --- Host suffixes, one slot per position a ------------------------------------------------------
 
@@ -175,6 +182,8 @@ for v in sorted(set(L.HOST_OFFSET.values())):
 full = (p_e - p_h) * r_h
 full1 = (p_e1 - p_h) * r_h
 full2 = (p_e2 - p_h) * r_h
+long_enough1 = long_enough1 * last_ok
+long_enough2 = long_enough2 * last2_ok
 
 if 'debug' in program.args:          # for tests only: opens the fingerprints and validity bits
     print_ln('debug suffix %s', suffix.reveal())

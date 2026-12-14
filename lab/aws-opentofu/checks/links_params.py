@@ -23,6 +23,8 @@ END_CHARS = bytes([0, 9, 10, 13, 32, 34, 35, 39, 60, 62])     # NUL tab LF CR sp
 BEFORE_DOMAIN = b".@"     # a host suffix starts at the host's start or after one of these
 AFTER_DOMAIN = b"/:?"     # the host ends at the first of these (or of END_CHARS) after the scheme
 FULL_MIN = 4              # shortest link (without scheme) looked up whole
+TRAILING = b"/.,;:!?)"    # a link is also looked up without its last one or two bytes if they are these
+                          # (a trailing slash, or punctuation after a link in a sentence)
 
 ROUNDS = 24               # keyed PRF: x -> (x + k_i)^17, ROUNDS times, then + k_ROUNDS
 EXPONENT = 17             # gcd(17, p - 1) = 1, so x^17 is a permutation of the field

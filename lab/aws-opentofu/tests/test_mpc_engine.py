@@ -399,6 +399,14 @@ class EndToEnd(MpcRelays):
         self.assertEqual((fa["checks"], fa["links"], fa["removed"]), ("2,3,4,9", "3", "2"))
         self.assertEqual(self.shares_sum(fa, fb), [1, 1])
 
+    def test_real_mpc_no_false_alarm_on_a_longer_link(self):
+        lists = os.path.join(self.tmp.name, "links")
+        make_links(lists, Protocol.LINK_ENTRIES)
+        (out_a, fa), (out_b, fb) = self.run_message([], body=b"Try https://phish.test/login2 and https://phish.test/logi\n",
+                                                   links=lists)
+        self.assertEqual((fa["checks"], fa["links"]), ("9", "2"))
+        self.assertEqual(self.shares_sum(fa, fb), [0, 0])
+
     def test_real_mpc_links_without_attachments(self):
         lists = os.path.join(self.tmp.name, "links")
         make_links(lists, Protocol.LINK_ENTRIES)

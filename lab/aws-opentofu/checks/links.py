@@ -185,9 +185,9 @@ def reference_candidates(window, h):
             out.append(window[a:t])
     if e - h >= L.FULL_MIN:
         out.append(window[h:e])
-    if e - h >= L.FULL_MIN + 1:
+    if e - h >= L.FULL_MIN + 1 and window[e - 1] in L.TRAILING:
         out.append(window[h:e - 1])
-    if e - h >= L.FULL_MIN + 2:
+    if e - h >= L.FULL_MIN + 2 and window[e - 1] in L.TRAILING and window[e - 2] in L.TRAILING:
         out.append(window[h:e - 2])
     return e, t, out
 
