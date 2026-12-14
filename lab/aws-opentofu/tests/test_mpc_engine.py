@@ -25,6 +25,9 @@ import checks_ref  # noqa: E402
 import dpf  # noqa: E402
 import hashlib  # noqa: E402
 import hashlist  # noqa: E402
+import linklist  # noqa: E402
+import links  # noqa: E402
+import links_params  # noqa: E402
 import make_corpus  # noqa: E402
 import test_mpc_check as base  # noqa: E402
 from test_checks import chunk_with, share_file  # noqa: E402
@@ -44,10 +47,13 @@ def split(atts, seed=1):
     return a, b
 
 
-def chunks(atts, total=2, keys=False):
+def chunks(atts, total=2, keys=False, body=b"x"):
     """The two chunks (relay A's and relay B's) of a message with these plaintext attachments;
-    keys: with DPF key pairs for the SHA-256 and the MD5 of each file, as the add-in sends them."""
+    keys: with DPF key pairs for the SHA-256 and the MD5 of each file, as the add-in sends them;
+    body: the body text, shared."""
     a, b = split(atts)
+    ba = bytes(secrets.randbelow(256) for _ in body)
+    bb = bytes((x - y) % 256 for x, y in zip(body, ba))
 
     def key_areas(content):
         sha = dpf.generate(hashlib.sha256(content).digest())
@@ -56,7 +62,7 @@ def chunks(atts, total=2, keys=False):
     pairs = [key_areas(att[256:]) if keys else (b"", b"") for att in atts]
 
     def files(shares, party):
-        return [("smilies-body.bin", share_file(0, b"x", kind=1))] + \
+        return [("smilies-body.bin", share_file(0, (ba, bb)[party], kind=1))] + \
             [("smilies-att-%d.bin" % (i + 1), share_file(i + 1, s, key=pairs[i][party])) for i, s in enumerate(shares)]
     return chunk_with(files(a, 0), 1, total), chunk_with(files(b, 1), 2, total)
 
@@ -101,22 +107,58 @@ def with_id(data):
     return data.replace(b"X-MPC-ID: X\n", b"X-MPC-ID: " + base.ID.encode() + b"\n", 1)
 
 
+def make_links(out_dir, entries):
+    """A link list (linklist.py index) from entries [(category, link|domain, value)]."""
+    os.makedirs(out_dir, exist_ok=True)
+    extra = os.path.join(out_dir, "extra.txt")
+    with open(extra, "w") as f:
+        f.write("# test entries\n" + "".join("%s %s %s\n" % e for e in entries))
+    return linklist.build(out_dir, extra, download=False)
+
+
+def list_fingerprints(entries, category):
+    out = set()
+    for cat, kind, value in entries:
+        if cat == category:
+            norm = linklist.normalize_link if kind == "link" else linklist.normalize_domain
+            out.add(links_params.fingerprint(norm(value)))
+    return out
+
+
+class FakeLinks:
+    """Stands in for links.run_links: relay B's bits from the plaintext body (the reference);
+    records what each relay was given."""
+
+    def __init__(self, body, entries):
+        self.bits = links.reference_bits(body, list_fingerprints(entries, "malware"),
+                                         list_fingerprints(entries, "phishing"))
+        self.count = len(links.reference_links(body))
+        self.given = {}
+
+    def __call__(self, mpspdz, party, share, hosts, workdir, timeout, rundir=None, binary=None, keys=None, lists=None):
+        self.given[party] = (len(share), keys, lists)
+        return {"links": self.count, "bits": self.bits if party == 1 else None, "runs": 2, "seconds": 0.1}
+
+
 class FakeParty:
     """Stands in for checks_mpc.run_party: answers with the reference verdict, as random shares."""
 
-    def __init__(self, atts, fail_party=None, disagree=False, listed=()):
+    def __init__(self, atts, fail_party=None, disagree=False, listed=(), link=(0, 0)):
         self.removed, warn, _ = checks_ref.check_message(atts, listed_hashes=listed)
         self.r = (secrets.randbelow(mc.P), secrets.randbelow(mc.P))
-        self.warn = warn
+        self.warn = warn | link[1]
+        self.block = link[0]
+        self.link_bits = {}
         self.fail_party = fail_party
         self.disagree = disagree
         self.calls = []
         self.sums = {}
 
     def __call__(self, mpspdz, party, shares, hosts, workdir, timeout, strict_encrypted=False, binary=None,
-                 extra=(), rundir=None, hash_sums_=None):
+                 extra=(), rundir=None, hash_sums_=None, link_bits=None):
         self.calls.append((party, [n for n, _ in shares], hosts))
         self.sums[party] = hash_sums_
+        self.link_bits[party] = link_bits
         time.sleep(0.3)
         if party == self.fail_party:
             raise checks_mpc.JobError("fake failure")
@@ -124,7 +166,7 @@ class FakeParty:
         if self.disagree and party == 1:
             removed = removed + [99]
         if party == 0:
-            result = "%d,%d" % ((-self.r[0]) % mc.P, (self.warn - self.r[1]) % mc.P)
+            result = "%d,%d" % ((self.block - self.r[0]) % mc.P, (self.warn - self.r[1]) % mc.P)
         else:
             result = "%d,%d" % self.r
         return {"removed": removed, "result": result, "seconds": 0.3,
@@ -135,8 +177,9 @@ class MpcRelays(base.TwoRelays):
     # The stub-engine tests of the base class don't apply here.
     locals().update({name: None for name in dir(base.TwoRelays) if name.startswith("test_")})
 
-    def write_config(self, role, stub="pass", wait=30, engine="mpc", encrypted_zip="warn", lists=None):
-        """lists: a directory of hash lists for this relay (default: none, so no stage 5)."""
+    def write_config(self, role, stub="pass", wait=30, engine="mpc", encrypted_zip="warn", lists=None, links=None):
+        """lists: a directory of hash lists for this relay (default: none, so no stage 5);
+        links: a directory of link lists (default: none, so no stage 9)."""
         path = super().write_config(role, stub, wait)
         root = os.path.join(self.tmp.name, role)
         port = {"A": 14701, "B": 14702}
@@ -144,8 +187,9 @@ class MpcRelays(base.TwoRelays):
             text = f.read()
         text = text.replace("[mpc-check]\n", "[mpc-check]\nengine = %s\naddress = 127.0.0.1\nmpc_port = %d\n"
                             "checks_lib = %s\nwork = %s/work\nmpspdz = %s\nencrypted_zip = %s\nhashlists = %s\n"
+                            "linklists = %s\n"
                             % (engine, port[role], CHECKS, root, MPSPDZ or "/nonexistent", encrypted_zip,
-                               lists or os.path.join(root, "no-lists")))
+                               lists or os.path.join(root, "no-lists"), links or os.path.join(root, "no-links")))
         text += "peer_mpc_port = %d\n" % port["B" if role == "A" else "A"]
         with open(path, "w") as f:
             f.write(text)
@@ -157,9 +201,9 @@ class MpcRelays(base.TwoRelays):
                     os.symlink(os.path.join(MPSPDZ, sub), os.path.join(rundir, sub))
         return path
 
-    def run_message(self, atts, total=2, keys=False, lists=(None, None), **kw):
-        a, b = chunks(atts, total, keys)
-        self.start("A", lists=lists[0], **kw)
+    def run_message(self, atts, total=2, keys=False, lists=(None, None), body=b"x", links=None, **kw):
+        a, b = chunks(atts, total, keys, body)
+        self.start("A", lists=lists[0], links=links, **kw)
         self.start("B", lists=lists[1], **kw)
         self.enqueue("A", with_id(a))
         self.enqueue("B", with_id(b))
@@ -175,17 +219,19 @@ class Protocol(MpcRelays):
     def setUp(self):
         super().setUp()
         self.real_run_party = checks_mpc.run_party
+        self.real_run_links = links.run_links
 
     def tearDown(self):
         checks_mpc.run_party = self.real_run_party
+        links.run_links = self.real_run_links
         super().tearDown()
 
     def test_both_relays_get_the_verdict(self):
         atts = [CORPUS["pdf"], CORPUS["exe_as_pdf"], CORPUS["doc"]]
         fake = checks_mpc.run_party = FakeParty(atts)
         (out_a, fa), (out_b, fb) = self.run_message(atts)
-        self.assertEqual((fa["checks"], fa["policy"], fa["removed"]), ("2,3,4", "2", "2"))
-        self.assertEqual((fb["checks"], fb["policy"], fb["removed"]), ("2,3,4", "2", "2"))
+        self.assertEqual((fa["checks"], fa["policy"], fa["removed"]), ("2,3,4", "3", "2"))
+        self.assertEqual((fb["checks"], fb["policy"], fb["removed"]), ("2,3,4", "3", "2"))
         self.assertEqual(self.shares_sum(fa, fb), [0, 1], "block 0, warn 1 (the .doc)")
         for out in (out_a, out_b):
             self.assertIn(b"smilies-att-3.bin", out)
@@ -245,6 +291,51 @@ class Protocol(MpcRelays):
         self.assertEqual(fa["checks"], "2,3,4")
         self.assertNotEqual(fa["result"], "0,0")
 
+    LINK_ENTRIES = [("malware", "domain", "evil-domain.test"), ("phishing", "link", "https://phish.test/login/"),
+                    ("malware", "link", "http://unused.test/x")]
+    BODY = (b"Hello,\r\nplease see https://cdn.EVIL-domain.test/a.exe and also\r\n"
+            b"https://phish.test/login and www.fine.test/ok.\r\n")
+
+    def test_stage9_blocks_a_malware_link_and_warns_on_phishing(self):
+        atts = [CORPUS["pdf"]]
+        lists = os.path.join(self.tmp.name, "links")
+        make_links(lists, self.LINK_ENTRIES)
+        fake_links = links.run_links = FakeLinks(self.BODY, self.LINK_ENTRIES)
+        self.assertEqual(fake_links.bits, (1, 1))
+        fake = checks_mpc.run_party = FakeParty(atts, link=fake_links.bits)
+        (out_a, fa), (out_b, fb) = self.run_message(atts, body=self.BODY, links=lists)
+        self.assertEqual((fa["checks"], fa["links"], fb["checks"], fb["links"]), ("2,3,4,9", "3", "2,3,4,9", "3"))
+        self.assertEqual(fake.link_bits, {0: None, 1: (1, 1)}, "relay B puts its link bits into the job")
+        self.assertEqual(self.shares_sum(fa, fb), [1, 1])
+        # What relay A sent: the tags of its lists under the keys it used, and nothing else.
+        _, keys, _ = fake_links.given[0]
+        _, _, sent = fake_links.given[1]
+        self.assertEqual(sent[0], links.list_tags(keys, list_fingerprints(self.LINK_ENTRIES, "malware")))
+        self.assertEqual(sent[1], links.list_tags(keys, list_fingerprints(self.LINK_ENTRIES, "phishing")))
+        self.assertEqual(fake_links.given[0][2], None, "relay A gets no tags")
+        self.assertEqual(fake_links.given[1][1], None, "relay B gets no keys")
+
+    def test_stage9_without_attachments(self):
+        body = b"Click https://phish.test/login/ now.\n"
+        lists = os.path.join(self.tmp.name, "links")
+        make_links(lists, self.LINK_ENTRIES)
+        fake_links = links.run_links = FakeLinks(body, self.LINK_ENTRIES)
+        fake = checks_mpc.run_party = FakeParty([])
+        (out_a, fa), (out_b, fb) = self.run_message([], body=body, links=lists)
+        self.assertEqual(fake.calls, [], "no attachments: no main job")
+        self.assertEqual((fa["checks"], fb["checks"], fa["links"]), ("9", "9", "1"))
+        self.assertEqual(self.shares_sum(fa, fb), [0, 1], "relay B made the shares; A got its share with the confirmation")
+
+    def test_stage9_left_out_without_lists(self):
+        atts = [CORPUS["pdf"]]
+        links.run_links = FakeLinks(self.BODY, self.LINK_ENTRIES)
+        fake = checks_mpc.run_party = FakeParty(atts)
+        (out_a, fa), (out_b, fb) = self.run_message(atts, body=self.BODY)
+        self.assertEqual((fa["checks"], fb["checks"]), ("2,3,4", "2,3,4"))
+        self.assertNotIn("links", fa)
+        self.assertEqual(fake.link_bits, {0: None, 1: None})
+        self.assertEqual(self.shares_sum(fa, fb), [0, 0])
+
     def test_stage5_runs_with_a_common_hash_list(self):
         # Attachment 1 is listed by SHA-256, 2 by MD5, 3 by both, 4 not at all.
         atts = [CORPUS["pdf"], CORPUS["docx"], CORPUS["txt"], CORPUS["doc"]]
@@ -298,6 +389,23 @@ class EndToEnd(MpcRelays):
         self.assertEqual((fa["checks"], fa["removed"]), ("2,3,4,5", "1,3,4"))
         self.assertEqual(fb["removed"], "1,3,4")
         self.assertEqual(self.shares_sum(fa, fb), [0, 0])
+
+    def test_real_mpc_job_with_links(self):
+        # A link to a subdomain of a listed malware domain blocks; a listed phishing link warns;
+        # a message without attachments gets its result too.
+        lists = os.path.join(self.tmp.name, "links")
+        make_links(lists, Protocol.LINK_ENTRIES)
+        (out_a, fa), (out_b, fb) = self.run_message([CORPUS["pdf"], CORPUS["exe_as_pdf"]], body=Protocol.BODY, links=lists)
+        self.assertEqual((fa["checks"], fa["links"], fa["removed"]), ("2,3,4,9", "3", "2"))
+        self.assertEqual(self.shares_sum(fa, fb), [1, 1])
+
+    def test_real_mpc_links_without_attachments(self):
+        lists = os.path.join(self.tmp.name, "links")
+        make_links(lists, Protocol.LINK_ENTRIES)
+        (out_a, fa), (out_b, fb) = self.run_message([], body=b"Hi, see https://www.fine.test/ and https://Phish.test/login/.\n",
+                                                   links=lists)
+        self.assertEqual((fa["checks"], fa["links"]), ("9", "2"))
+        self.assertEqual(self.shares_sum(fa, fb), [0, 1])
 
     def test_real_mpc_job(self):
         cases = ["pdf", "exe_as_pdf", "docm", "zip_with_exe", "locked_zip_pdf"]

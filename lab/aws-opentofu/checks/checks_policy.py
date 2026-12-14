@@ -1,7 +1,8 @@
 """Malware checks, stages 2-5: the rule tables (policy 2) and the regions of an attachment they read.
 
 Policy 2 = policy 1 (stages 2-4) + stage 5: each relay also inputs its DPF sums (known-malware
-list), and an attachment on the list is removed. The relays compare the policy before a job,
+list), and an attachment on the list is removed. Policy 3 = policy 2 + stage 9: relay B also
+inputs two bits from the link check (malware link: block; phishing link: warn). The relays compare the policy before a job,
 so a relay with policy 1 code and one with policy 2 code don't run a job with different inputs.
 
 One source for the three places that apply the rules:
@@ -15,7 +16,7 @@ ends at byte 253. Every region below sits at a position that depends only on the
 Standard library only.
 """
 
-POLICY_VERSION = 2
+POLICY_VERSION = 3
 
 NAME_FIELD = 256
 NAME_END = 253                  # last byte of the name, inside the name field

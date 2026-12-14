@@ -1,4 +1,4 @@
-# Malware checks, stages 2-5, as an MP-SPDZ program for the two MPC relays (policy 2).
+# Malware checks, stages 2-5 and 9, as an MP-SPDZ program for the two MPC relays (policy 3).
 #
 # Compile (from the MP-SPDZ directory, with checks_policy.py in Programs/Source):
 #     ./compile.py -F 20 smilies_checks N          N = number of attachments
@@ -16,7 +16,9 @@
 #                 (N x (TAIL + GAP)) and the fixed bytes (position-major: position k of
 #                 attachment s at k * N + s); then N values below p, their stage 5 sums (their
 #                 DPF key of each attachment evaluated at the listed hashes and added up)
-#   party 1 only: two random values below p, party 1's shares of the block and warn results
+#   party 1 only: two bits from stage 9 (links_params, links.py), a link on the malware list and a
+#                 link on the phishing list (or a body too long to search: warn); then two random
+#                 values below p, party 1's shares of the block and warn results
 # Outputs (-OF out writes them to out-P<party>-0):
 #   both:         "remove <list of N bits>"   (opened: which attachments to strip)
 #   party 0 only: "shares <block> <warn>"     party 0's shares mod p; party 1's are its inputs
@@ -60,6 +62,8 @@ H = rebuild(N * RH)
 T = rebuild(N * RT)
 FX = rebuild(NF * N)
 hash_sum = sint.get_input_from(0, size=N) + sint.get_input_from(1, size=N)
+link_block = sint.get_input_from(1)
+link_warn = sint.get_input_from(1)
 r_block = sint.get_input_from(1)
 r_warn = sint.get_input_from(1)
 
@@ -197,8 +201,8 @@ warn_sum = unknown_with_magic + macro_ext + sum(fam[f] for f in P.WARN_FAMILIES)
 remove = any_(remove_sum, 6)
 warn_each = any_(warn_sum, 6)
 kept_warn = (1 - remove) * warn_each
-warn = any_(sum(kept_warn) if N > 1 else kept_warn, 6)
-block = sint(0)                      # stages 2-4 never block; stage 5 will
+warn = any_((sum(kept_warn) if N > 1 else kept_warn) + link_warn, 7)
+block = link_block                   # stages 2-5 remove attachments; only a malware link blocks
 
 if 'debug' in program.args:       # for tests only: opens every intermediate bit
     named = dict(fam)

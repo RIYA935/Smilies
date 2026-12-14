@@ -222,11 +222,11 @@ with `554 5.7.1 … Listed on the MPC lab blocklist`, and bob gets a bounce for 
 `systemctl status opendkim opendmarc` shows the checkers, and on a mail server
 `systemctl status mpc-fromcheck` the From: check.
 
-## Malware checks (stages 2–5)
+## Malware checks (stages 2–5 and 9)
 
 A mail domain's two entry relays (relay-a and relay-b for mail to blue.mpc) each hold one share
-of every chunk, so they are the pair that checks the attachments together, in MPC, without either
-seeing them:
+of every chunk, so they are the pair that checks the attachments and the links in the body
+together, in MPC, without either seeing them:
 
 ```
 alice ──► relay-a  (role A, chunk 1) ──► relay-c ──► mail.blue.mpc ──► Outlook add-in
@@ -252,9 +252,12 @@ What runs, for every attachment (the plan is in the strategy doc's "Stages 2–4
   the results up, and puts that sum into the MPC job; the two sums add up to 0 if the file isn't
   on the list (1 or 2 if it is), and each one alone looks random. The job turns that into a remove bit with the other stages, so
   the relays don't learn which stage, or whether stage 5, removed an attachment.
+- **Stage 9, links in the body** (method B in the strategy doc): is a link in the body on a list
+  of malicious links, or does its host belong to a listed domain? See "Links (stage 9)" below. A
+  malware link blocks the message (Junk); a phishing link warns.
 
-Only one bit per attachment is opened: remove it or not. The warn bit stays shared and goes to
-the add-in in the header. The rules are in `checks/checks_policy.py` (policy 2);
+Only one bit per attachment is opened: remove it or not. The block and warn bits stay shared
+and go to the add-in in the header. The rules are in `checks/checks_policy.py` (policy 3);
 `checks/checks_ref.py` applies them to plaintext and is the specification;
 `checks/smilies_checks.mpc` is the MP-SPDZ program, which must agree with it bit for bit.
 
@@ -262,12 +265,12 @@ the add-in in the header. The rules are in `checks/checks_policy.py` (policy 2);
 |---|---|
 | Entry relays (port 25) | Postfix accepts the chunk at once and hands it to **mpc-check**, an after-queue content filter (`content_filter=mpccheck:dummy`, a pipe transport). mpc-check removes any `X-MPC-Malware` the sender wrote and keeps the chunk in `/var/spool/mpc-check` until the other relay has the chunk with the same `X-MPC-ID` (up to 10 minutes). Relay A then sends "start" with the attachment numbers and sizes; relay B checks it holds the same, and both run their MP-SPDZ party on their shares (up to 5 minutes). A asks B to "confirm" they got the same removed list; then each adds `X-MPC-Malware`, removes the attachments to remove, and passes its chunk back to Postfix with `sendmail`. Mail that isn't a chunk for its domain goes straight back. |
 | Recipient's mail server | `X-MPC-Malware` is handled like `Authentication-Results`: on port 2525 (relays only) it keeps only its own domain's relays' headers; on port 25, and from its own users (port 587), it removes them all. |
-| Outlook add-in | Adds the two relays' shares (mod 2^61 - 1). Warn or unchecked: rejoined with a banner and the category "MPC: malware check warning". Removed attachments are left out and named in the banner, by number and file name ("Attachment 2 (invoice.pdf.exe) was removed …"): each relay keeps a share of just the removed file's name field, so the add-in can rebuild the name but not the file. (Block, which policy 2 doesn't use: not rejoined, chunks to Junk Email.) Setting: `UseMalwareChecks`. |
+| Outlook add-in | Adds the two relays' shares (mod 2^61 - 1). Warn or unchecked: rejoined with a banner and the category "MPC: malware check warning". Removed attachments are left out and named in the banner, by number and file name ("Attachment 2 (invoice.pdf.exe) was removed …"): each relay keeps a share of just the removed file's name field, so the add-in can rebuild the name but not the file. Block (a malware link, stage 9): not rejoined, chunks to Junk Email. Setting: `UseMalwareChecks`. |
 
 The header each relay adds (named after itself, like Authentication-Results):
 
 ```
-X-MPC-Malware: relay.provider-a.test; v=1; id=<X-MPC-ID>; checks=2,3,4,5; policy=2; removed=2; result=<block share>,<warn share>
+X-MPC-Malware: relay.provider-a.test; v=1; id=<X-MPC-ID>; checks=2,3,4,5,9; policy=3; links=3; removed=2; result=<block share>,<warn share>
 ```
 
 `result` is this relay's share of two bits, block and warn: the two relays' shares add up (mod
@@ -277,7 +280,9 @@ placeholder text (a file a broken or hostile sender put there in the clear, whic
 the shares and the checks), and says so with `outside=<count>`; the add-in then warns. `result=unchecked` means the job didn't run: the other relay's chunk didn't arrive
 in time, the job failed or took too long, the relays disagreed, or the message wasn't split in two.
 `checks=2,3,4` (without 5) means the job ran without stage 5, because the two relays had no
-hash list in common (see below).
+hash list in common (see below). `links=` is the number of links stage 9 found in the body;
+without it, stage 9 didn't run (no link lists on relay A yet, or `link_check = "off"`). A
+message without attachments gets `checks=9` and only the link check.
 
 **How long it takes.** Each attachment costs the same, whatever its size: about 0.7 seconds and
 76 MB sent each way on a fast machine (about 145,000 small zero tests, mostly the ZIP name scan). On
@@ -325,6 +330,48 @@ user data changes). Within the hour both relays' lists hold it
 `sudo systemctl start mpc-hashlist` on each). Send bob `test.txt` with another file: the add-in
 rejoins the message without `test.txt` and names it in the banner, and the header says
 `checks=2,3,4,5`. Change one byte of the file and send it again: it goes through.
+
+**Links (stage 9).** The body is shared as its plain-text version (UTF-8). Three MPC steps,
+all run by the two entry relays (`checks/links.py`, `smilies_links_find.mpc`,
+`smilies_links_tag.mpc`; `checks/links_params.py` holds the parameters):
+
+1. Find the markers `https://`, `http://` and `www.` (any case) in the whole body, in pieces of
+   128 KB that overlap by 7 bytes (so a marker across a boundary is found; the pieces keep the
+   relays' memory use small), and open where they are: the relays learn where each link starts
+   and its scheme, nothing else.
+2. For each link, in a 256-byte window from its start (in batches of 64 links): find, without opening them,
+   where the host ends (the first `/`, `:`, `?` or end character after the scheme) and where the
+   link ends (space, quote, `<`, `>`, `#`, a line break). Candidate pieces: the host and each part
+   of it after a dot or an `@` (so `cdn.evil.test` matches a listed `evil.test`), and the whole
+   link without its scheme, also without its last one or two characters (a trailing `/`, `.`,
+   or `/.`). Every position of the window is a slot, filled with a piece's fingerprint (linear,
+   so computed locally) or a random value; relay A's keyed PRF (24 rounds of x ↦ (x + k)^17, a
+   new key for each message) is applied in MPC and the tags are opened to relay B only.
+3. Relay A has sent relay B, with "start", the tags of its lists' entries under the same key.
+   Relay B looks its tags up and puts two bits into the main job: a malware link (block), a
+   phishing link (warn). Case doesn't matter.
+
+The lists: the OpenPhish community feed (phishing links; free, non-commercial use only), URLhaus
+(malware links; with your abuse.ch Auth-Key in `urlhaus_auth_key`) and your own entries in
+`test_malicious_links`. `mpc-linklist.timer` rebuilds them every 6 hours into
+`/var/lib/mpc-check/links` with `linklist.py build`; `linklist.py stats` shows what's in them.
+Only relay A uses them. Variable `link_check` (`on`, or `off`). The key ends up in the relays'
+user data: anyone who can read the instances' attributes in your AWS account can read it.
+
+What stage 9 doesn't see: links without a marker (a bare `evil.test/login`), links only in the
+HTML version of the message (buttons, images), links inside attachments, and links behind a URL
+shortener. Cost (measured here, two parties on one machine): a 58 KB body with 20 links, about
+10 s; a 333 KB body with 5 links, 15 s; 100 links, 42 s. It grows with the body's length and the
+number of links, not with the size of the lists. A job that takes longer than
+`job_limit_seconds` (300) goes on unchecked.
+
+**Try stage 9.** In `terraform.tfvars`:
+`test_malicious_links = ["malware domain bad-example.test", "phishing link https://phish-example.test/login"]`,
+then `tofu apply` (this rebuilds the servers). Check the lists on relay-a:
+`sudo -u mpccheck python3 /usr/local/lib/mpc-check/linklist.py stats`. Send bob a message with
+`https://www.bad-example.test/file` in the text: it goes to Junk (block). One with
+`https://phish-example.test/login` gets the warning banner. `journalctl -u mpc-check` on relay-a
+shows `links: N found, checked in …s`.
 
 **Try it.** Send bob a message from alice with a few attachments, for example a PDF, a program
 renamed `invoice.pdf`, a ZIP with a `.exe` inside and an old `.doc`. Bob's add-in should rejoin it

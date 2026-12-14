@@ -1,0 +1,200 @@
+# Malware checks, stage 9 (links, method B), step 2: the tags of each link's candidate pieces.
+#
+# Compile (from the MP-SPDZ directory, with links_params.py in Programs/Source):
+#     ./compile.py -F 20 smilies_links_tag n        n = links (a LINK_BUCKETS size; unused ones
+#                                                   are all zero bytes)
+# Run like smilies_checks (semi-party.x, -P 2^61 - 1).
+#
+# The relays cut a WINDOW-byte window of their shares from each link's start (step 1 revealed
+# where links start, and the scheme, so the host offset h: 8 for https://, 7 for http://, 0 for
+# www.). Nothing else is opened to both: where a link or its host ends stays secret. For each
+# link, with e = the first END_CHARS byte (or WINDOW) and t = the first byte from h on that is one
+# of AFTER_DOMAIN or END_CHARS (the host's end), the candidates are
+#   - every host suffix [a, t) with h <= a < t and a == h or the byte before a in BEFORE_DOMAIN:
+#     the host itself and each part of it after a dot (or an @), so a listed domain also matches
+#     its subdomains;
+#   - the whole link without its scheme, [h, e), [h, e - 1) and [h, e - 2) (a trailing "/", "."
+#     or "/."), if at least FULL_MIN, FULL_MIN + 1 and FULL_MIN + 2 bytes long.
+# Every position is a candidate slot; a slot that isn't a valid candidate gets a random value.
+# Each slot's linear fingerprint is computed locally, then relay A's keyed PRF is applied in MPC
+# and the tags are opened to relay B (party 1) only.
+#
+# Inputs, in this order:
+#   party 0 only: n values, each link's host offset (public); KEYS values, the PRF keys (secret)
+#   both:         their share bytes of the windows, position-major (byte j of link k at j * n + k)
+# Output: "tags <SLOTS * n values>" to party 1 only.
+
+import sys
+sys.path.insert(0, 'Programs/Source')
+import links_params as L
+
+program.use_edabit(True)
+program.set_security(40)
+
+n = int(program.args[1])
+W = L.WINDOW
+p = L.P61
+
+h = sint.get_input_from(0, size=n).reveal()
+keys = [sint.get_input_from(0) for _ in range(L.KEYS)]
+
+
+def rebuild(size):
+    a = sint.get_input_from(0, size=size)
+    b = sint.get_input_from(1, size=size)
+    planes = []
+    for bit in (a + b).bit_decompose(9)[:8]:
+        arr = sint.Array(size)
+        arr.assign_vector(bit)
+        planes.append(arr)
+    break_point()
+    return planes
+
+
+B = rebuild(W * n)
+
+
+def equals(chars):
+    """1 where the byte is one of chars (distinct, so at most one matches); W * n bits."""
+    total = 0
+    for c in chars:
+        count = 0
+        for bit in range(8):
+            v = B[bit].get_vector(0, W * n)
+            count = count + ((1 - v) if (c >> bit) & 1 else v)
+        total = total + count.equal(0, 4)
+    return total
+
+
+def to_array(vec, cls=sint):
+    arr = cls.Array(len(vec))
+    arr.assign_vector(vec)
+    break_point()
+    return arr
+
+
+def prefix_or(arr):
+    """In place: arr[j] = 1 if any of arr[0..j] is (per link, position-major)."""
+    d = 1
+    while d < W:
+        late = arr.get_vector(d * n, (W - d) * n)
+        early = arr.get_vector(0, (W - d) * n)
+        arr.assign_vector(late + early - late * early, base=d * n)
+        break_point()
+        d *= 2
+
+
+def first(arr):
+    """One-hot of the first 1 in a prefix-OR array: W + 1 positions, the last for none."""
+    rows = [arr.get_vector(0, n)]
+    for j in range(1, W):
+        rows.append(arr.get_vector(j * n, n) - arr.get_vector((j - 1) * n, n))
+    rows.append(1 - arr.get_vector((W - 1) * n, n))
+    return rows
+
+
+# Public helpers, element (j, k) at j * n + k.
+pos = cint.Array(W * n)
+hrep = cint.Array(W * n)
+for j in range(W):
+    pos.assign_vector(cint(j, size=n), base=j * n)
+    hrep.assign_vector(h, base=j * n)
+J, H = pos.get_vector(), hrep.get_vector()
+
+end_chars = equals(L.END_CHARS)
+S_end = to_array(end_chars)
+S_host = to_array((end_chars + equals(L.AFTER_DOMAIN)) * (J >= H))
+before = equals(L.BEFORE_DOMAIN)
+prefix_or(S_end)
+prefix_or(S_host)
+
+# --- Fingerprints: P[j] = sum of (fold(byte_i) + 1) * R^i for i < j, per link -------------------
+
+PF = []
+acc = sint(0, size=n)
+power = 1
+PF.append(acc)
+for j in range(W):
+    y = 1
+    for bit in range(8):
+        if bit != 5:
+            y = y + B[bit].get_vector(j * n, n) * (1 << bit)
+    acc = acc + y * power
+    PF.append(acc)
+    power = power * L.R % p
+
+# P at the host's end t and at the link's end e (and e - 1), selected with secret one-hots.
+t_hot = first(S_host)
+e_hot = first(S_end)
+p_t = sint(0, size=n)
+p_e = sint(0, size=n)
+p_e1 = sint(0, size=n)
+p_e2 = sint(0, size=n)
+for j in range(W + 1):
+    p_t = p_t + t_hot[j] * PF[j]
+    p_e = p_e + e_hot[j] * PF[j]
+    if j > 0:
+        p_e1 = p_e1 + e_hot[j] * PF[j - 1]
+    if j > 1:
+        p_e2 = p_e2 + e_hot[j] * PF[j - 2]
+
+# --- Host suffixes, one slot per position a ------------------------------------------------------
+
+prow = sint.Array(W * n)
+trow = sint.Array(W * n)
+shifted = sint.Array(W * n)          # the byte before position a is in BEFORE_DOMAIN (0 for a = 0)
+rinv = cint.Array(W * n)
+for a in range(W):
+    prow.assign_vector(PF[a], base=a * n)
+    trow.assign_vector(p_t, base=a * n)
+    rinv.assign_vector(cint(pow(L.R, -a, p), size=n), base=a * n)
+shifted.assign_vector(sint(0, size=n), base=0)
+before_arr = to_array(before)
+shifted.assign_vector(before_arr.get_vector(0, (W - 1) * n), base=n)
+break_point()
+start_ok = (H == J) + (H < J) * shifted.get_vector()
+in_host = (J >= H) * (1 - S_host.get_vector())
+suffix = (trow.get_vector() - prow.get_vector()) * rinv.get_vector()
+suffix_ok = start_ok * in_host
+
+# --- The whole link without its scheme ---------------------------------------------------------
+
+p_h = sint(0, size=n)
+r_h = cint(0, size=n)
+long_enough = sint(0, size=n)
+long_enough1 = sint(0, size=n)
+long_enough2 = sint(0, size=n)
+for v in sorted(set(L.HOST_OFFSET.values())):
+    is_v = h == v
+    p_h = p_h + is_v * PF[v]
+    r_h = r_h + is_v * pow(L.R, -v, p)
+    # e - h >= FULL_MIN exactly when no end character in [h, h + FULL_MIN - 1]
+    long_enough = long_enough + is_v * (1 - S_end.get_vector((v + L.FULL_MIN - 1) * n, n))
+    long_enough1 = long_enough1 + is_v * (1 - S_end.get_vector((v + L.FULL_MIN) * n, n))
+    long_enough2 = long_enough2 + is_v * (1 - S_end.get_vector((v + L.FULL_MIN + 1) * n, n))
+full = (p_e - p_h) * r_h
+full1 = (p_e1 - p_h) * r_h
+full2 = (p_e2 - p_h) * r_h
+
+if 'debug' in program.args:          # for tests only: opens the fingerprints and validity bits
+    print_ln('debug suffix %s', suffix.reveal())
+    print_ln('debug suffix_ok %s', suffix_ok.reveal())
+    print_ln('debug full %s %s %s %s', full.reveal(), long_enough.reveal(), full1.reveal(), long_enough1.reveal())
+
+pieces = sint.concat([suffix, full, full1, full2])
+valid = sint.concat([suffix_ok, long_enough, long_enough1, long_enough2])
+size = len(pieces)
+noise = sint.get_random(size=size)
+x = noise + valid * (pieces - noise)
+
+# --- Keyed PRF ----------------------------------------------------------------------------------
+
+for i in range(L.ROUNDS):
+    x = x + keys[i].expand_to_vector(size)
+    x2 = x * x
+    x4 = x2 * x2
+    x8 = x4 * x4
+    x16 = x8 * x8
+    x = x16 * x
+x = x + keys[L.ROUNDS].expand_to_vector(size)
+print_ln_to(1, 'tags %s', x.reveal_to(1))

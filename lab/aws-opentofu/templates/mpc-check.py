@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""MPC lab: malware checks at the recipient's MPC relays (stages 2-4 in MPC, or a test stub).
+"""MPC lab: malware checks at the recipient's MPC relays (stages 2-5 and 9 in MPC, or a test stub).
 
 Runs on each entry relay as a Postfix after-queue content filter, the way amavisd-new runs
 antivirus: the relay accepts a chunk at once, and this program checks it before passing it on.
@@ -21,19 +21,24 @@ the job; past either, the chunk goes on with result=unchecked.
 
 The header (one per chunk, named after this relay like Authentication-Results):
 
-  X-MPC-Malware: relay.provider-a.test; v=1; id=<X-MPC-ID>; checks=2,3,4,5; policy=2; removed=2;
-                 result=<b>,<w>
+  X-MPC-Malware: relay.provider-a.test; v=1; id=<X-MPC-ID>; checks=2,3,4,5,9; policy=3; links=4;
+                 removed=2; result=<b>,<w>
 
 result holds this relay's shares mod p = 2^61 - 1 of two bits, block and warn; the Outlook
 add-in adds the shares of all chunks, so neither relay learns the verdict. removed lists the
 attachments both relays took out (the only thing the job opens). outside=N (only when N > 0)
 counts parts the relay took out because they weren't share files: files the sender's mail
-program put in the chunk in the clear, which would bypass the shares and the checks.
+program put in the chunk in the clear, which would bypass the shares and the checks. links=N
+(when stage 9 ran) is the number of links found in the (whole) body: the relays learn where they
+start.
 
 Two engines (engine in the configuration):
-  mpc   stages 2-4 (file type, extension, inside ZIP and Office files), run by both relays in
-        MP-SPDZ on their shares (checks_mpc.py, smilies_checks.mpc). A sends B "start", both run
-        their party, then A asks B to "confirm" they agree on the removed list.
+  mpc   stages 2-4 (file type, extension, inside ZIP and Office files), 5 (known-malware hashes)
+        and 9 (links in the body), run by both relays in MP-SPDZ on their shares (checks_mpc.py,
+        links.py and the .mpc programs). A sends B "start" (with, for stage 9, the tags of its
+        link lists under a new key), both run their party, then A asks B to "confirm" they agree
+        on the removed list. For a message without attachments, B makes the result shares from
+        its stage 9 bits and hands A its share with the confirmation.
   stub  shares of a fixed verdict (stub_verdict: pass, warn, block, unchecked or remove:N), to
         test the add-in's actions.
 
@@ -88,6 +93,7 @@ class Config:
         self.work = "/var/lib/mpc-check"      # <domain>/ (Player-Data, Programs) and jobs/
         self.encrypted_zip = "warn"
         self.hashlists = "/var/lib/mpc-check/hashes"   # stage 5 indexes (hashlist.py); "off" = no stage 5
+        self.linklists = "/var/lib/mpc-check/links"    # stage 9 indexes (linklist.py); "off" = no stage 9
         self.domains = {}  # domain -> {"peer", "peer_address", "peer_port", "role"}
 
 
@@ -106,6 +112,7 @@ def load_config(path):
     mpc_port = 2601                     ; mpc: MP-SPDZ port (the same on both relays)
     encrypted_zip = warn                ; mpc: warn | remove (locked ZIPs; both relays alike)
     hashlists = /var/lib/mpc-check/hashes ; mpc: known-malware lists (stage 5), or off
+    linklists = /var/lib/mpc-check/links  ; mpc: malicious link lists (stage 9, used by relay A), or off
 
     [domain blue.mpc]                   ; one section per mail domain this relay checks
     peer = relay.provider-b.test
@@ -140,6 +147,7 @@ def load_config(path):
     if c.encrypted_zip not in ("warn", "remove"):
         raise SystemExit("mpc-check: encrypted_zip must be warn or remove")
     c.hashlists = s.get("hashlists", c.hashlists).strip()
+    c.linklists = s.get("linklists", c.linklists).strip()
     for section in cp.sections():
         if not section.startswith("domain "):
             continue
@@ -298,9 +306,10 @@ def strip_outside(data):
     return out.getvalue(), taken[0]
 
 
-def header_value(config, mpc_id, result, removed, checks, policy=None, outside=0):
-    return "%s; v=1; id=%s; checks=%s;%s removed=%s;%s result=%s" % (
+def header_value(config, mpc_id, result, removed, checks, policy=None, outside=0, links=None):
+    return "%s; v=1; id=%s; checks=%s;%s%s removed=%s;%s result=%s" % (
         config.name, mpc_id, checks or "none", " policy=%s;" % policy if policy else "",
+        " links=%d;" % links if links is not None else "",
         ",".join(str(n) for n in removed), " outside=%d;" % outside if outside else "", result)
 
 
@@ -485,35 +494,97 @@ def stage5_sums(config, files, list_id, mpc_id):
     return sums
 
 
-def run_mpc(config, domain, mpc_id, peer, files, list_id=None):
-    """Runs this relay's party of the job. files = [(number, share, key)]; list_id the hash
-    list both relays use for stage 5 (None: without stage 5). Returns {"result", "removed", "checks"}."""
+def run_mpc(config, domain, mpc_id, peer, job, list_id=None, link=None):
+    """Runs this relay's party of the job. job = (files, body): files = [(number, share, key)],
+    body = this relay's body share (or None); list_id: the hash list both relays use for stage 5
+    (None: without stage 5); link: for stage 9, A's keys (role A) or (malware tags, phishing
+    tags) (role B); None: without stage 9.
+    Returns {"result", "removed", "checks", "policy", "links"}; for a message without
+    attachments, role B's also has "peer_share" (A's result share) and role A's result is
+    "pending" until B's confirmation brings it."""
     cm = checks(config)
+    files, body = job
     workdir = os.path.join(config.work, "jobs", safe_id(mpc_id))
     party = 0 if peer["role"] == "A" else 1
-    sums = stage5_sums(config, files, list_id, mpc_id)
-    shares = [(n, share) for n, share, _ in files]
-    out = cm.run_party(config.mpspdz, party, shares, mpc_hosts(config, peer), workdir, config.job_limit,
-                       strict_encrypted=config.encrypted_zip == "remove", rundir=os.path.join(config.work, domain),
-                       hash_sums_=sums)
-    shutil.rmtree(workdir, ignore_errors=True)
-    log.info("id=%s: MPC party %d done in %ss, removed %s", mpc_id, party, out["seconds"], out["removed"] or "none")
-    return {"result": out["result"], "removed": out["removed"], "checks": out["checks"],
-            "policy": cm.P.POLICY_VERSION}
+    hosts = mpc_hosts(config, peer)
+    rundir = os.path.join(config.work, domain)
+    done = {"removed": [], "policy": cm.P.POLICY_VERSION, "links": None}
+    checks_done = []
+    link_bits = None
+    try:
+        if link is not None and body is not None:
+            import links as lk
+            out = lk.run_links(config.mpspdz, party, body, hosts, os.path.join(workdir, "links"), config.job_limit,
+                               rundir, keys=link if party == 0 else None, lists=link if party == 1 else None)
+            link_bits = out["bits"]
+            done["links"] = out["links"]
+            log.info("id=%s: links: %d found, checked in %ss (%d MP-SPDZ runs)", mpc_id, out["links"],
+                     out["seconds"], out["runs"])
+        if files:
+            sums = stage5_sums(config, files, list_id, mpc_id)
+            shares = [(n, share) for n, share, _ in files]
+            out = cm.run_party(config.mpspdz, party, shares, hosts, workdir, config.job_limit,
+                               strict_encrypted=config.encrypted_zip == "remove", rundir=rundir,
+                               hash_sums_=sums, link_bits=link_bits)
+            log.info("id=%s: MPC party %d done in %ss, removed %s", mpc_id, party, out["seconds"], out["removed"] or "none")
+            done.update(result=out["result"], removed=out["removed"])
+            checks_done.append(out["checks"])
+        elif party == 1:
+            r_block, r_warn = secrets.randbelow(P), secrets.randbelow(P)
+            b, w = link_bits or (0, 0)
+            done.update(result="%d,%d" % (r_block, r_warn), peer_share="%d,%d" % ((b - r_block) % P, (w - r_warn) % P))
+        else:
+            done["result"] = "pending"
+    finally:
+        shutil.rmtree(workdir, ignore_errors=True)
+    if done["links"] is not None:
+        checks_done.append("9")
+    done["checks"] = ",".join(checks_done)
+    return done
 
 
 def job_request(config, data):
-    """What A sends B with "start", from A's chunk: (request fields, [(number, share, key)]);
-    an empty list means there is nothing to run (no attachments)."""
+    """What A sends B with "start", from A's chunk: (request fields, (files, body)), files =
+    [(number, share, key)], body = the body share or None."""
     cm = checks(config)
     if chunk_total(data) != 2:
         raise cm.JobError("the message was split into %s shares, the MPC job needs 2" % chunk_total(data))
     files = cm.attachment_files(data)
+    import links as lk
+    try:
+        body = lk.body_share(data)
+    except lk.LinkError as e:
+        raise cm.JobError(str(e))
     return {"summary": cm.summary([(n, share) for n, share, _ in files]), "policy": cm.P.POLICY_VERSION,
-            "encrypted_zip": config.encrypted_zip}, files
+            "encrypted_zip": config.encrypted_zip, "body": None if body is None else len(body)}, (files, body)
+
+
+def link_request(config, mpc_id):
+    """Role A, stage 9: (keys, request fields) with the tags of this relay's link lists under
+    new keys, or (None, None) without stage 9 (no lists here, or linklists = off)."""
+    if config.linklists.lower() in ("", "off", "none"):
+        return None, None
+    checks(config)
+    import linklist
+    import links as lk
+    loaded = linklist.load(config.linklists)
+    if loaded is None:
+        log.info("id=%s: no link lists yet; stage 9 left out", mpc_id)
+        return None, None
+    list_id, lists = loaded
+    keys = lk.new_keys()
+    started = time.time()
+    fields = {"list": list_id, "malware": lk.pack(lk.list_tags(keys, lists["malware"])),
+              "phishing": lk.pack(lk.list_tags(keys, lists["phishing"]))}
+    log.info("id=%s: link list %s (%d malware, %d phishing) tagged in %.1fs", mpc_id, list_id,
+             len(lists["malware"]), len(lists["phishing"]), time.time() - started)
+    return keys, fields
 
 
 # --- Peer protocol: one JSON line each way per connection ----------------------------------------
+
+MAX_REQUEST = 64 << 20      # a "start" carries relay A's list tags
+
 
 def ask_peer(peer, request, timeout=10.0):
     with socket.create_connection((peer["peer_address"], peer["peer_port"]), timeout=timeout) as s:
@@ -530,7 +601,7 @@ class PeerHandler(socketserver.StreamRequestHandler):
         daemon = self.server.daemon
         address = self.client_address[0]
         try:
-            request = json.loads(self.rfile.readline(65536) or b"{}")
+            request = json.loads(self.rfile.readline(MAX_REQUEST) or b"{}")
             domain = str(request.get("domain", "")).lower()
             peer = daemon.config.domains.get(domain)
             if peer is None or peer["peer_address"] != address:
@@ -596,7 +667,7 @@ class Daemon:
             if missing:
                 log.warning("id=%s: attachment(s) %s to remove were not in the chunk", meta["id"], missing)
         value = header_value(self.config, meta["id"], verdict["result"], removed, verdict.get("checks", ""),
-                             verdict.get("policy"), outside)
+                             verdict.get("policy"), outside, verdict.get("links"))
         data = add_header(data, HEADER, value)
         reinject(self.config, meta["sender"], meta["recipients"], data)
         self.spool.remove(key)
@@ -623,9 +694,20 @@ class Daemon:
                 mine, shares = job_request(self.config, self.spool.data(item[0]))
             except Exception as e:
                 return {"error": str(e)}
-            for field in ("summary", "policy", "encrypted_zip"):
+            for field in ("summary", "policy", "encrypted_zip", "body"):
                 if request.get(field) != mine[field]:
                     return {"error": "%s differs: %r here, %r there" % (field, mine[field], request.get(field))}
+            link = None
+            if request.get("links") is not None:
+                if mine["body"] is None:
+                    return {"error": "no body share here for the link check"}
+                try:
+                    import links as lk
+                    link = (lk.unpack(request["links"]["malware"]), lk.unpack(request["links"]["phishing"]))
+                except Exception as e:
+                    return {"error": "bad link tags: %s" % e}
+            if not shares[0] and link is None:
+                return {"error": "nothing to run"}
             try:
                 list_id = common_list([str(i) for i in request.get("hashlists") or []], hash_lists(self.config))
             except Exception as e:
@@ -633,12 +715,12 @@ class Daemon:
                 list_id = None
             self.spool.save_verdict(domain, mpc_id, {"state": "running", "at": time.time()})
             self.busy = True
-        threading.Thread(target=self.run_b, args=(domain, mpc_id, peer, shares, list_id), daemon=True).start()
+        threading.Thread(target=self.run_b, args=(domain, mpc_id, peer, shares, list_id, link), daemon=True).start()
         return {"ok": True, "hashlist": list_id}
 
-    def run_b(self, domain, mpc_id, peer, shares, list_id=None):
+    def run_b(self, domain, mpc_id, peer, shares, list_id=None, link=None):
         try:
-            verdict = run_mpc(self.config, domain, mpc_id, peer, shares, list_id)
+            verdict = run_mpc(self.config, domain, mpc_id, peer, shares, list_id, link)
         except Exception as e:
             log.warning("id=%s: MPC job failed: %s", mpc_id, e)
             verdict = dict(UNCHECKED)
@@ -664,9 +746,10 @@ class Daemon:
                 answer = {"failed": "removed lists differ: %s here" % v.get("removed")}
             else:
                 v["state"] = "done"
+                share = v.pop("peer_share", None)
                 self.spool.save_verdict(domain, mpc_id, v)
                 self.wake.set()
-                return {"ok": True}
+                return {"ok": True, "result": share} if share else {"ok": True}
             # A will send "unchecked" next; until then, keep this chunk.
             return answer
 
@@ -686,12 +769,15 @@ class Daemon:
             except Exception as e:
                 log.warning("id=%s: can't read the hash lists, stage 5 left out: %s", mpc_id, e)
                 request["hashlists"] = []
-            if not shares:
+            keys = None
+            if shares[1] is not None:
+                keys, request["links"] = link_request(self.config, mpc_id)
+            if not shares[0] and keys is None:
                 mine, theirs = zero_shares()
                 return {"result": mine, "removed": [], "checks": checks(self.config).CHECKS, "state": "sending",
                         "peer_result": theirs, "policy": request["policy"]}
             try:
-                answer = ask_peer(peer, dict(request, op="start", domain=domain, id=mpc_id))
+                answer = ask_peer(peer, dict(request, op="start", domain=domain, id=mpc_id), timeout=60.0)
             except OSError as e:
                 log.info("id=%s: will retry starting the job (%s)", mpc_id, e)
                 return None
@@ -704,7 +790,7 @@ class Daemon:
                 raise checks(self.config).JobError("the peer picked hash list %r, which isn't here" % list_id)
             if list_id is None and request["hashlists"]:
                 log.info("id=%s: no hash list in common with the peer; stage 5 left out", mpc_id)
-            verdict = run_mpc(self.config, domain, mpc_id, peer, shares, list_id)
+            verdict = run_mpc(self.config, domain, mpc_id, peer, shares, list_id, keys)
             verdict["state"] = "confirm"
             return verdict
         except Exception as e:
@@ -743,6 +829,12 @@ class Daemon:
                                              "removed": verdict["removed"]})
                     if answer.get("wait"):
                         continue
+                    if answer.get("ok") and verdict.get("result") == "pending":
+                        share = str(answer.get("result") or "")
+                        if not re.fullmatch(r"\d+,\d+", share):
+                            answer = {"failed": "no result share for a message without attachments"}
+                        else:
+                            verdict["result"] = share
                     if answer.get("ok"):
                         verdict["state"] = "done"
                         self.spool.save_verdict(domain, mpc_id, verdict)

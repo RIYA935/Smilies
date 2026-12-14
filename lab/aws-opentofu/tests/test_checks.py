@@ -113,7 +113,8 @@ class RelayHelpers(unittest.TestCase):
         import tempfile
         with tempfile.TemporaryDirectory() as d:
             checks_mpc.write_inputs(os.path.join(d, "p0"), 0, shares, True)
-            checks_mpc.write_inputs(os.path.join(d, "p1"), 1, shares, False, masks=(5, 6), hash_sums_=[7, P_MOD - 1])
+            checks_mpc.write_inputs(os.path.join(d, "p1"), 1, shares, False, masks=(5, 6), hash_sums_=[7, P_MOD - 1],
+                                    link_bits=(1, 0))
             lines0 = open(os.path.join(d, "p0")).read().splitlines()
             lines1 = open(os.path.join(d, "p1")).read().splitlines()
         self.assertEqual(lines0[0], "0 1", "LNK allowed only for files of 8 bytes or more")
@@ -126,16 +127,17 @@ class RelayHelpers(unittest.TestCase):
         self.assertEqual(fixed[P.fixed_index("name", 253) * n:][:2], [ord("t"), ord("n")], "position-major")
         self.assertEqual(lines0[5], "0 0", "no stage 5 sums: zeros")
         self.assertEqual(lines1[3], "7 %d" % (P_MOD - 1), "then the stage 5 sums")
-        self.assertEqual(lines1[4], "5 6", "party 1's masks come last")
+        self.assertEqual(lines1[4], "1 0", "then the stage 9 bits")
+        self.assertEqual(lines1[5], "5 6", "party 1's masks come last")
         self.assertEqual(lines1[:3], lines0[2:5], "both parties write the same layout")
 
     def test_parse_output(self):
-        removed, shares = checks_mpc.parse_output("policy 2\nremove [0, 1]\nshares -5 7\n", 2)
+        removed, shares = checks_mpc.parse_output("policy 3\nremove [0, 1]\nshares -5 7\n", 2)
         self.assertEqual(removed, [0, 1])
         self.assertEqual(shares, (checks_mpc.PRIME - 5, 7))
-        self.assertEqual(checks_mpc.parse_output("policy 2\nremove 1\n", 1), ([1], None))
+        self.assertEqual(checks_mpc.parse_output("policy 3\nremove 1\n", 1), ([1], None))
         with self.assertRaises(checks_mpc.JobError):
-            checks_mpc.parse_output("policy 1\nremove 1\n", 1)
+            checks_mpc.parse_output("policy 2\nremove 1\n", 1)
         with self.assertRaises(checks_mpc.JobError):
             checks_mpc.parse_output("remove [0]\n", 2)
 

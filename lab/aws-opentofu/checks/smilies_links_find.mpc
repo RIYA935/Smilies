@@ -1,0 +1,51 @@
+# Malware checks, stage 9 (links, method B), step 1: where the links start.
+#
+# Compile (from the MP-SPDZ directory, with links_params.py in Programs/Source):
+#     ./compile.py -F 20 smilies_links_find L         L = body bytes searched (a BODY_BUCKETS size)
+# Run like smilies_checks (semi-party.x, -P 2^61 - 1).
+#
+# Inputs: both parties, their share bytes (0-255) of the first L bytes of the body (zeros past its
+# end). Output, opened to both: for each marker of links_params.MARKERS, one bit per position,
+# "marker <name> <bits>": the bit is 1 where the marker starts (case doesn't matter). That is all
+# the relays learn here: where links start, and with which scheme.
+
+import sys
+sys.path.insert(0, 'Programs/Source')
+import links_params as L
+
+program.use_edabit(True)
+program.set_security(40)
+
+N = int(program.args[1])
+
+
+def rebuild(n):
+    """Both parties' share bytes -> the real bytes as 8 shared bit planes (bit 0 first)."""
+    a = sint.get_input_from(0, size=n)
+    b = sint.get_input_from(1, size=n)
+    planes = []
+    for bit in (a + b).bit_decompose(9)[:8]:
+        arr = sint.Array(n)
+        arr.assign_vector(bit)
+        planes.append(arr)
+    break_point()
+    return planes
+
+
+B = rebuild(N)
+
+
+def letter(c):
+    return 65 <= (c & 0xDF) <= 90
+
+
+for name, marker in L.MARKERS:
+    size = N - len(marker) + 1
+    count = 0
+    for k, c in enumerate(marker):
+        for bit in range(8):
+            if letter(c) and bit == 5:
+                continue
+            v = B[bit].get_vector(k, size)
+            count = count + ((1 - v) if (c >> bit) & 1 else v)
+    print_ln('marker %s %s', name, count.equal(0, 7).reveal())

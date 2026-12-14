@@ -42,6 +42,7 @@ RELAY_FILES='${relay_files}'
 MPC_ENGINE='${mpc_engine}'
 MPC_PARTY='${mpc_party}'
 KNOWN_MALWARE='${known_malware}'
+LINK_CHECK='${link_check}'
 MPSPDZ=/opt/mp-spdz
 
 export DEBIAN_FRONTEND=noninteractive
@@ -264,11 +265,20 @@ EOF
       install -m 0755 /tmp/mp-spdz/bin/Linux-adx/semi-party.x "$MPSPDZ/semi-party.x"
       rm -rf /tmp/mp-spdz /tmp/mp-spdz.tar.xz
     fi
-    install -m 0644 /usr/local/lib/mpc-check/checks_policy.py /usr/local/lib/mpc-check/smilies_checks.mpc "$MPSPDZ/Programs/Source/"
+    install -m 0644 /usr/local/lib/mpc-check/checks_policy.py /usr/local/lib/mpc-check/smilies_checks.mpc \
+      /usr/local/lib/mpc-check/links_params.py /usr/local/lib/mpc-check/smilies_links_find.mpc \
+      /usr/local/lib/mpc-check/smilies_links_tag.mpc "$MPSPDZ/Programs/Source/"
     chown -R mpccheck:mpccheck "$MPSPDZ"
     # One program per number of attachments; compiled on first use, these ahead of time.
     for n in 1 2 3; do
       (cd "$MPSPDZ" && runuser -u mpccheck -- python3 compile.py -F 20 smilies_checks "$n" > /dev/null)
+    done
+    # Stage 9: one program per body size and per number of links; the common ones ahead of time.
+    for size in 1024 2048 4096 8192; do
+      (cd "$MPSPDZ" && runuser -u mpccheck -- python3 compile.py -F 20 smilies_links_find "$size" > /dev/null)
+    done
+    for n in 1 2 3 4; do
+      (cd "$MPSPDZ" && runuser -u mpccheck -- python3 compile.py -F 20 smilies_links_tag "$n" > /dev/null)
     done
 
     # This relay's TLS key and both parties' certificates, for each domain it checks.
@@ -305,6 +315,8 @@ CERT
     printf 'encrypted_zip = %s\n' '${encrypted_zip}'
     printf '; stage 5: known-malware lists (mpc-hashlist builds them hourly from ClamAV) | off\n'
     if [ "$KNOWN_MALWARE" = clamav ]; then echo 'hashlists = /var/lib/mpc-check/hashes'; else echo 'hashlists = off'; fi
+    printf '; stage 9: malicious link lists (mpc-linklist builds them every 6 hours; relay A uses them) | off\n'
+    if [ "$LINK_CHECK" = on ]; then echo 'linklists = /var/lib/mpc-check/links'; else echo 'linklists = off'; fi
     echo "$CHECK_PAIRS" | while read -r d peer addr role; do
       [ -n "$d" ] || continue
       printf '\n[domain %s]\npeer = %s\npeer_address = %s\npeer_port = 2600\nrole = %s\n' "$d" "$peer" "$addr" "$role"
@@ -344,9 +356,45 @@ Persistent=true
 WantedBy=timers.target
 UNIT
   fi
+  # Stage 9: the link lists (OpenPhish, URLhaus with the Auth-Key, the test entries), every 6 hours.
+  if [ "$LINK_CHECK" = on ]; then
+    install -d -m 0755 /etc/mpc-check
+    cat > /etc/mpc-check/extra-links.txt <<'LINKS'
+# Test entries from test_malicious_links in OpenTofu: "<malware|phishing> <link|domain> <value>"
+${test_links}
+LINKS
+    if [ -n '${urlhaus_key}' ]; then
+      install -m 0640 -o root -g mpccheck /dev/null /etc/mpc-check/urlhaus.key
+      printf '%s\n' '${urlhaus_key}' > /etc/mpc-check/urlhaus.key
+    fi
+    cat > /etc/systemd/system/mpc-linklist.service <<'UNIT'
+[Unit]
+Description=MPC lab: malicious link lists for stage 9
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+User=mpccheck
+Group=mpccheck
+ExecStart=/usr/bin/python3 /usr/local/lib/mpc-check/linklist.py build
+UNIT
+    cat > /etc/systemd/system/mpc-linklist.timer <<'UNIT'
+[Unit]
+Description=MPC lab: rebuild the stage 9 link lists every 6 hours
+
+[Timer]
+OnActiveSec=2min
+OnCalendar=00/6:17
+Persistent=true
+
+[Install]
+WantedBy=timers.target
+UNIT
+  fi
   cat > /etc/systemd/system/mpc-check.service <<'UNIT'
 [Unit]
-Description=MPC lab: malware checks (stages 2-5) with the peer relay
+Description=MPC lab: malware checks (stages 2-5 and 9) with the peer relay
 After=network-online.target
 Wants=network-online.target
 
@@ -600,6 +648,9 @@ if [ "$ROLE" = "relay" ]; then
     systemctl enable clamav-freshclam
     systemctl restart clamav-freshclam
     systemctl enable --now mpc-hashlist.timer
+  fi
+  if [ "$LINK_CHECK" = on ]; then
+    systemctl enable --now mpc-linklist.timer
   fi
 fi
 systemctl enable postfix

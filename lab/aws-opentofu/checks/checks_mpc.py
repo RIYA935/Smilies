@@ -112,7 +112,7 @@ def hash_sums(files, hash_list):
 
 # --- Inputs and outputs -----------------------------------------------------------------------
 
-def write_inputs(path, party, shares, strict_encrypted=False, masks=None, hash_sums_=None):
+def write_inputs(path, party, shares, strict_encrypted=False, masks=None, hash_sums_=None, link_bits=(0, 0)):
     """Writes the input file of one party (see the header of smilies_checks.mpc)."""
     regions = [P.regions(share) for _, share in shares]
     gap = bytes(P.GAP)
@@ -127,6 +127,7 @@ def write_inputs(path, party, shares, strict_encrypted=False, masks=None, hash_s
         lines.append(" ".join(map(str, buf)))
     lines.append(" ".join(str(v % PRIME) for v in (hash_sums_ or [0] * len(shares))))
     if party == 1:
+        lines.append("%d %d" % tuple(link_bits))
         lines.append("%d %d" % masks)
     with open(path, "w") as f:
         f.write("\n".join(lines) + "\n")
@@ -153,28 +154,73 @@ def parse_output(text, n):
 def compile_program(mpspdz, n, timeout=600, extra=()):
     """Compiles smilies_checks for n attachments once and keeps it (Programs/Bytecode).
     extra: more program arguments ("debug" opens every intermediate bit; tests only)."""
-    name = "-".join([PROGRAM, str(n)] + list(extra))
+    return compile_any(mpspdz, PROGRAM, [str(n)] + list(extra), ["checks_policy.py"], timeout)
+
+
+def compile_any(mpspdz, program, args, deps=(), timeout=600):
+    """Compiles Programs/Source/<program>.mpc with these arguments once and keeps it; again when
+    the source or one of deps (other files in Programs/Source) is newer. Returns its name."""
+    name = "-".join([program] + list(args))
     schedule = os.path.join(mpspdz, "Programs", "Schedules", name + ".sch")
-    source = os.path.join(mpspdz, "Programs", "Source", PROGRAM + ".mpc")
-    policy = os.path.join(mpspdz, "Programs", "Source", "checks_policy.py")
-    newest = max(os.path.getmtime(source), os.path.getmtime(policy))
+    sources = [os.path.join(mpspdz, "Programs", "Source", f) for f in [program + ".mpc"] + list(deps)]
+    newest = max(os.path.getmtime(f) for f in sources)
     with open(os.path.join(mpspdz, ".compile.lock"), "w") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
         if os.path.exists(schedule) and os.path.getmtime(schedule) >= newest:
             return name
-        r = subprocess.run(["python3", "compile.py", "-F", "20", PROGRAM, str(n)] + list(extra), cwd=mpspdz,
+        r = subprocess.run(["python3", "compile.py", "-F", "20", program] + list(args), cwd=mpspdz,
                            stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=timeout)
         if r.returncode != 0:
             raise JobError("compile failed: " + r.stdout.decode("utf-8", "replace")[-500:])
     return name
 
 
+def run_program(mpspdz, party, name, input_text, hosts, workdir, timeout, rundir=None, binary=None):
+    """Runs one party of a compiled program with this input; returns its output text. The input
+    and output files hold shares and are deleted; the log stays in workdir."""
+    os.makedirs(workdir, exist_ok=True)
+    with open(os.path.join(workdir, "in-P%d-0" % party), "w") as f:
+        f.write(input_text)
+    with open(os.path.join(workdir, "hosts"), "w") as f:
+        f.write("\n".join(hosts) + "\n")
+    out = os.path.join(workdir, "out")
+    try:
+        os.unlink(out + "-P%d-0" % party)
+    except FileNotFoundError:
+        pass
+    binary = binary or os.path.join(mpspdz, "semi-party.x")
+    cmd = [binary, "-N", "2", "-p", str(party), "-P", str(PRIME), "-b", "10000",
+           "-ip", os.path.join(workdir, "hosts"), "-IF", os.path.join(workdir, "in"), "-OF", out, name]
+    try:
+        r = subprocess.run(cmd, cwd=rundir or mpspdz, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=timeout)
+    except subprocess.TimeoutExpired:
+        raise JobError("%s: party %d took longer than %.0fs" % (name, party, timeout))
+    log = r.stdout.decode("utf-8", "replace")
+    with open(os.path.join(workdir, name.split("-")[0] + ".log"), "w") as f:
+        f.write(log)
+    try:
+        if r.returncode != 0:
+            raise JobError("%s: party %d exited %d: %s" % (name, party, r.returncode, log.strip()[-300:]))
+        try:
+            with open(out + "-P%d-0" % party) as f:
+                return f.read()
+        except FileNotFoundError:
+            raise JobError("%s: party %d wrote no output" % (name, party))
+    finally:
+        for leftover in ("in-P%d-0" % party, "out-P%d-0" % party):
+            try:
+                os.unlink(os.path.join(workdir, leftover))
+            except FileNotFoundError:
+                pass
+
+
 def run_party(mpspdz, party, shares, hosts, workdir, timeout, strict_encrypted=False, binary=None, extra=(),
-              rundir=None, hash_sums_=None):
+              rundir=None, hash_sums_=None, link_bits=None):
     """Runs one party of the job. hosts: ["host:port" of party 0, "host:port" of party 1].
     mpspdz: the MP-SPDZ directory (compiler and Programs). rundir: where the party runs, with
     Programs (or a link to it) and Player-Data holding this pair's TLS keys; default mpspdz.
     hash_sums_: this relay's stage 5 sums (hash_sums), or None to leave stage 5 out.
+    link_bits: relay B's stage 9 bits (block, warn); None if stage 9 didn't run (then 0, 0).
     Returns {"removed": attachment numbers, "result": "<block share>,<warn share>", "checks"}."""
     n = len(shares)
     if n == 0:
@@ -182,7 +228,8 @@ def run_party(mpspdz, party, shares, hosts, workdir, timeout, strict_encrypted=F
     os.makedirs(workdir, exist_ok=True)
     name = compile_program(mpspdz, n, extra=extra)
     masks = (secrets.randbelow(PRIME), secrets.randbelow(PRIME)) if party == 1 else None
-    write_inputs(os.path.join(workdir, "in-P%d-0" % party), party, shares, strict_encrypted, masks, hash_sums_)
+    write_inputs(os.path.join(workdir, "in-P%d-0" % party), party, shares, strict_encrypted, masks, hash_sums_,
+                 link_bits or (0, 0))
     with open(os.path.join(workdir, "hosts"), "w") as f:
         f.write("\n".join(hosts) + "\n")
     out = os.path.join(workdir, "out")

@@ -213,12 +213,17 @@ locals {
   # The relays' scripts are too big for EC2 user data (16 KB); they are put in an S3 bucket that
   # only this VPC can read, and each relay checks them against these SHA-256 sums.
   relay_files = {
-    "mpc-check.py"       = "templates/mpc-check.py"
-    "checks_policy.py"   = "checks/checks_policy.py"
-    "checks_mpc.py"      = "checks/checks_mpc.py"
-    "dpf.py"             = "checks/dpf.py"
-    "hashlist.py"        = "checks/hashlist.py"
-    "smilies_checks.mpc" = "checks/smilies_checks.mpc"
+    "mpc-check.py"           = "templates/mpc-check.py"
+    "checks_policy.py"       = "checks/checks_policy.py"
+    "checks_mpc.py"          = "checks/checks_mpc.py"
+    "dpf.py"                 = "checks/dpf.py"
+    "hashlist.py"            = "checks/hashlist.py"
+    "links_params.py"        = "checks/links_params.py"
+    "links.py"               = "checks/links.py"
+    "linklist.py"            = "checks/linklist.py"
+    "smilies_links_find.mpc" = "checks/smilies_links_find.mpc"
+    "smilies_links_tag.mpc"  = "checks/smilies_links_tag.mpc"
+    "smilies_checks.mpc"     = "checks/smilies_checks.mpc"
   }
   # Without Windows line endings, whatever Git did on checkout: the files run on Linux.
   relay_file_content = { for n, p in local.relay_files : n => replace(file("${path.module}/${p}"), "\r\n", "\n") }
@@ -594,6 +599,9 @@ resource "aws_instance" "lab" {
     encrypted_zip   = var.encrypted_zip
     known_malware   = var.known_malware
     test_hashes     = join("\n", [for h in var.test_malware_hashes : lower(trimspace(h))])
+    link_check      = var.link_check
+    test_links      = join("\n", [for l in var.test_malicious_links : trimspace(l)])
+    urlhaus_key     = each.value.role == "relay" ? var.urlhaus_auth_key : ""
     mpc_address     = local.private_ip[each.key]
     mpc_party       = contains(keys(local.mpc_party), each.key) ? tostring(local.mpc_party[each.key]) : ""
     mpc_key         = contains(keys(local.mpc_party), each.key) ? trimspace(tls_private_key.mpc[each.key].private_key_pem) : ""

@@ -119,3 +119,46 @@ variable "test_malware_hashes" {
     error_message = "Each test_malware_hashes entry must be \"<hash> <size>\" or \"<hash> *\", the hash being a SHA-256 (64 hex digits) or an MD5 (32)."
   }
 }
+
+variable "link_check" {
+  description = <<-EOT
+    Malware checks, stage 9 (links in the body, method B): "on" (default): the relays find the
+    links in the shared body and look them up in the OpenPhish feed, URLhaus (with
+    urlhaus_auth_key) and test_malicious_links, in MPC; a malware link blocks the message, a
+    phishing link warns. "off": no stage 9.
+  EOT
+  type        = string
+  default     = "on"
+
+  validation {
+    condition     = contains(["on", "off"], var.link_check)
+    error_message = "link_check must be \"on\" or \"off\"."
+  }
+}
+
+variable "urlhaus_auth_key" {
+  description = "Your abuse.ch Auth-Key, for URLhaus's malware link list (stage 9). Empty: URLhaus is left out. It ends up in the relays' user data, readable by anyone who can read the instances' attributes in this AWS account."
+  type        = string
+  default     = ""
+  sensitive   = true
+
+  validation {
+    condition     = can(regex("^[A-Za-z0-9_-]*$", var.urlhaus_auth_key))
+    error_message = "urlhaus_auth_key must be letters, digits, - and _ only."
+  }
+}
+
+variable "test_malicious_links" {
+  description = <<-EOT
+    Extra entries for the stage 9 lists, to test with harmless links: "<malware|phishing> <link|domain> <value>",
+    e.g. "malware domain bad-example.test" (also matches its subdomains) or
+    "phishing link https://example.test/login". Malware blocks the message (Junk); phishing warns.
+  EOT
+  type        = list(string)
+  default     = []
+
+  validation {
+    condition     = alltrue([for l in var.test_malicious_links : can(regex("^(malware|phishing) (link|domain) [^ ']+$", trimspace(l)))])
+    error_message = "Each test_malicious_links entry must be \"<malware|phishing> <link|domain> <value>\" (no spaces or quotes in the value)."
+  }
+}

@@ -220,14 +220,16 @@ that don't add these results (and remove the category from chunks that already f
 
 **Malware checks.** After the sender checks, the add-in reads the verdict the recipient's
 MPC relays added to each chunk (see the lab's
-[Malware checks](../lab/aws-opentofu/README.md#malware-checks-stages-25)):
+[Malware checks](../lab/aws-opentofu/README.md#malware-checks-stages-25-and-9)):
 
 ```
-X-MPC-Malware: relay.provider-a.test; v=1; id=<X-MPC-ID>; checks=2,3,4,5; policy=2; removed=2; result=<block share>,<warn share>
+X-MPC-Malware: relay.provider-a.test; v=1; id=<X-MPC-ID>; checks=2,3,4,5,9; policy=3; links=3; removed=2; result=<block share>,<warn share>
 ```
 
 Only the header named after the relay in the chunk's `X-MPC-Via` counts. The add-in adds the two
-relays' shares mod 2^61 - 1 to get two bits, block and warn, which neither relay learns.
+relays' shares mod 2^61 - 1 to get two bits, block and warn, which neither relay learns. Block
+comes from a link in the body on a malware list (stage 9); warn from a phishing link, a body too
+long to search for links, or a risky attachment that wasn't removed.
 
 | Verdict | What the add-in does |
 |---|---|
@@ -303,7 +305,7 @@ the recipient's two entry relays evaluate their keys at every hash on ClamAV's k
 list for files of the attachment's size (MD5 keys at the MD5 entries, which are most of ClamAV's
 list, SHA-256 keys at the SHA-256 ones): the two sums are shares of "this file is on the list",
 and an attachment on it is removed like one stages 2–4 remove (see the lab's
-[Malware checks](../lab/aws-opentofu/README.md#malware-checks-stages-25)). A key records its
+[Malware checks](../lab/aws-opentofu/README.md#malware-checks-stages-25-and-9)). A key records its
 input size: 4,381 bytes for a SHA-256 (256 bits), 2,205 for an MD5 (128 bits), so each
 attachment carries about 6.6 KB of keys per share.
 
